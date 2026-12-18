@@ -16,6 +16,7 @@ find_package(Eigen3 3.4 REQUIRED NO_MODULE)
 add_library(carla_plan_core STATIC
   cpp/src/geometry.cpp
   cpp/src/spline.cpp
+  cpp/src/reference_path.cpp
 )
 target_include_directories(carla_plan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
 target_link_libraries(carla_plan_core PUBLIC Eigen3::Eigen)
@@ -30,6 +31,7 @@ include(GoogleTest)
 set(CARLA_PLAN_TESTS
   test_geometry
   test_spline
+  test_reference_path
 )
 foreach(t IN LISTS CARLA_PLAN_TESTS)
   add_executable(${t} cpp/tests/${t}.cpp)
