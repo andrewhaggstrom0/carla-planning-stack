@@ -1,0 +1,26 @@
+server:
+  host: localhost
+  port: 2000
+  tm_port: 8000
+  timeout: 120.0
+
+world:
+  town: Town03
+  fixed_delta_seconds: 0.05   # 20 Hz
+  no_rendering: false         # true = server skips rendering (headless evals)
+  seed: 0
+
+ego:
+  blueprint: vehicle.lincoln.mkz_2020
+  spawn_index: 0
+
+route:
+  goal_index: 50              # route starts wherever the ego spawns
+  sampling_resolution: 2.0
+  target_speed_kmh: 30.0
+
+run:
+  name: route_basic_agent
+  max_ticks: 3000             # 150 s cap
+  out_dir: runs
+  record: true                # CARLA recorder, saved on the server (Windows) side
