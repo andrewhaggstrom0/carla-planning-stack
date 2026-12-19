@@ -4,6 +4,7 @@
 
 #include <limits>
 
+#include "carla_plan/control.hpp"
 #include "carla_plan/geometry.hpp"
 #include "carla_plan/path_smoothing.hpp"
 #include "carla_plan/reference_path.hpp"
@@ -68,4 +69,54 @@ PYBIND11_MODULE(_core, m) {
       .def("accel", &SpeedProfile::accel, py::arg("s"))
       .def("s_grid", &SpeedProfile::s_grid)
       .def("v_grid", &SpeedProfile::v_grid);
+
+  using carla_plan::LongitudinalPid;
+  using carla_plan::PidGains;
+  using carla_plan::StanleyController;
+  using carla_plan::StanleyGains;
+  using carla_plan::StanleyOutput;
+  using carla_plan::VehicleParams;
+
+  py::class_<VehicleParams>(m, "VehicleParams")
+      .def(py::init([](double wheelbase, double max_steer) {
+             return VehicleParams{wheelbase, max_steer};
+           }),
+           py::arg("wheelbase") = 2.875, py::arg("max_steer") = 1.22)
+      .def_readwrite("wheelbase", &VehicleParams::wheelbase)
+      .def_readwrite("max_steer", &VehicleParams::max_steer);
+
+  py::class_<StanleyGains>(m, "StanleyGains")
+      .def(py::init([](double k, double k_soft) { return StanleyGains{k, k_soft}; }),
+           py::arg("k") = 1.0, py::arg("k_soft") = 1.0)
+      .def_readwrite("k", &StanleyGains::k)
+      .def_readwrite("k_soft", &StanleyGains::k_soft);
+
+  py::class_<StanleyOutput>(m, "StanleyOutput")
+      .def_readonly("steer", &StanleyOutput::steer)
+      .def_readonly("delta", &StanleyOutput::delta)
+      .def_readonly("cte", &StanleyOutput::cte)
+      .def_readonly("heading_err", &StanleyOutput::heading_err)
+      .def_readonly("s", &StanleyOutput::s);
+
+  py::class_<StanleyController>(m, "StanleyController")
+      .def(py::init<VehicleParams, StanleyGains>(), py::arg("vehicle"), py::arg("gains"))
+      .def("compute", &StanleyController::compute, py::arg("path"), py::arg("front_x"),
+           py::arg("front_y"), py::arg("yaw"), py::arg("v"), py::arg("s_lo"), py::arg("s_hi"));
+
+  py::class_<PidGains>(m, "PidGains")
+      .def(py::init([](double kp, double ki, double kff, double i_max) {
+             return PidGains{kp, ki, kff, i_max};
+           }),
+           py::arg("kp") = 0.5, py::arg("ki") = 0.1, py::arg("kff") = 0.15, py::arg("i_max") = 0.5)
+      .def_readwrite("kp", &PidGains::kp)
+      .def_readwrite("ki", &PidGains::ki)
+      .def_readwrite("kff", &PidGains::kff)
+      .def_readwrite("i_max", &PidGains::i_max);
+
+  py::class_<LongitudinalPid>(m, "LongitudinalPid")
+      .def(py::init<PidGains>(), py::arg("gains"))
+      .def("step", &LongitudinalPid::step, py::arg("v_ref"), py::arg("a_ref"), py::arg("v"),
+           py::arg("dt"))
+      .def("reset", &LongitudinalPid::reset)
+      .def_property_readonly("integral", &LongitudinalPid::integral);
 }
