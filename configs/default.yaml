@@ -26,3 +26,8 @@ run:
   max_ticks: 3000             # 150 s cap
   out_dir: runs
   record: true                # CARLA recorder, saved on the server (Windows) side
+
+control:
+  a_lat_max: 2.5              # m/s^2, comfortable cornering
+  a_accel: 1.5                # m/s^2
+  a_decel: 3.0                # m/s^2, comfortable braking
