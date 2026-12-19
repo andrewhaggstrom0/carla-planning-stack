@@ -22,7 +22,7 @@ route:
   target_speed_kmh: 30.0
 
 run:
-  name: route_basic_agent
+  name: route                 # controller name gets appended
   max_ticks: 3000             # 150 s cap
   out_dir: runs
   record: true                # CARLA recorder, saved on the server (Windows) side
@@ -31,3 +31,11 @@ control:
   a_lat_max: 2.5              # m/s^2, comfortable cornering
   a_accel: 1.5                # m/s^2
   a_decel: 3.0                # m/s^2, comfortable braking
+  controller: stanley         # stanley | basic_agent
+  stanley_k: 1.0
+  stanley_k_soft: 1.0
+  pid_kp: 0.5
+  pid_ki: 0.1
+  pid_kff: 0.15
+  pid_i_max: 0.5
+  speed_preview_s: 0.5        # s of look-ahead for the speed target (covers actuator lag)

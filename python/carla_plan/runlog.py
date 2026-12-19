@@ -12,7 +12,7 @@ from .config import to_dict
 
 
 class RunLogger:
-    FIELDS = ["frame", "t", "x", "y", "yaw", "speed",
+    FIELDS = ["frame", "t", "x", "y", "yaw", "speed", "s", "v_ref", "cte_front", "a_lat",
               "steer", "throttle", "brake", "lat_err", "heading_err", "route_idx"]
 
     def __init__(self, cfg):

@@ -1,32 +1,58 @@
-"""Step 2.6: drive a global route with a placeholder follower and log tracking error per tick."""
+"""Drive a route with our stack (Stanley + PID on a smoothed path + speed profile) or with
+CARLA's BasicAgent, scoring both the same way: car-centre Frenet d vs the smoothed path,
+over steady driving only (s in [5 m, L - 5 m])."""
 import argparse
+import csv
 import math
 
 import carla
 import numpy as np
 from agents.navigation.basic_agent import BasicAgent
-from agents.navigation.global_route_planner import GlobalRoutePlanner
 
-from carla_plan import wrap_angle
+from carla_plan import (LongitudinalPid, PidGains, StanleyController, StanleyGains, VehicleParams,
+                        wrap_angle)
 from carla_plan.config import load_config
+from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
 from carla_plan.sim import CarlaSession
 
-
-def route_arrays(route):
-    xy = np.array([[wp.transform.location.x, wp.transform.location.y] for wp, _ in route])
-    yaw = np.radians([wp.transform.rotation.yaw for wp, _ in route])
-    return xy, yaw
+SCORE_MARGIN_M = 5.0   # skip spawn transient and final stop when scoring
+CREEP_SPEED = 1.0      # m/s; profile starts here so the min-over-window target is never 0 at rest
 
 
-def tracking_error(x, y, yaw, xy, ryaw, hint):
-    """Nearest route point (searched in a window ahead of the last one) -> signed errors.
-    lat_err > 0 means the ego is to the RIGHT of the path (CARLA's y axis points right)."""
-    lo, hi = max(0, hint - 5), min(len(xy), hint + 40)
-    i = lo + int(np.argmin(np.hypot(xy[lo:hi, 0] - x, xy[lo:hi, 1] - y)))
-    dx, dy = x - xy[i, 0], y - xy[i, 1]
-    lat = -math.sin(ryaw[i]) * dx + math.cos(ryaw[i]) * dy
-    return lat, wrap_angle(yaw - ryaw[i]), i
+def vehicle_geometry(ego):
+    """Wheelbase, max road-wheel angle, and front-axle offset along the heading, from CARLA physics."""
+    wheels = ego.get_physics_control().wheels
+    raw = [np.array([w.position.x, w.position.y]) for w in wheels]
+    scale = 0.01 if np.linalg.norm((raw[0] + raw[1]) / 2 - (raw[2] + raw[3]) / 2) > 50 else 1.0  # cm?
+    pos = [p * scale for p in raw]
+    front, rear = (pos[0] + pos[1]) / 2, (pos[2] + pos[3]) / 2
+    tf = ego.get_transform()
+    yaw = math.radians(tf.rotation.yaw)
+    fwd = np.array([math.cos(yaw), math.sin(yaw)])
+    loc = np.array([tf.location.x, tf.location.y])
+    return dict(wheelbase=float(np.linalg.norm(front - rear)),
+                max_steer=math.radians(wheels[0].max_steer_angle),
+                front_offset=float((front - loc) @ fwd),
+                wheel_units="cm" if scale == 0.01 else "m")
+
+
+def save_reference(run_dir, path, prof):
+    with open(run_dir / "reference.csv", "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["s", "x", "y", "heading", "curvature", "v_ref"])
+        for s in np.arange(0.0, path.length, 0.5):
+            p = path.position(s)
+            w.writerow([round(s, 2), p[0], p[1], path.heading(s), path.curvature(s), prof.speed(s)])
+
+
+def speed_target(prof, s_from, s_to, n=6):
+    """Slowest planned speed between the front axle and the look-ahead point: brake early for a
+    curve, but never speed back up until the whole window has cleared it."""
+    window = np.linspace(s_from, s_to, n)
+    v_win = [prof.speed(x) for x in window]
+    k = int(np.argmin(v_win))
+    return v_win[k], prof.accel(window[k])
 
 
 def follow_spectator(world, tf):
@@ -41,68 +67,117 @@ def main():
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL")
     args = ap.parse_args()
     cfg = load_config(args.config, args.set)
+    ctrl = cfg.control.controller
+    if ctrl not in ("stanley", "basic_agent"):
+        raise SystemExit(f"control.controller must be stanley or basic_agent, got {ctrl!r}")
+    cfg.run.name = f"{cfg.run.name}_{ctrl}"
     log = RunLogger(cfg)
     print("run dir:", log.dir)
+    dt = cfg.world.fixed_delta_seconds
 
     with CarlaSession(cfg) as sim:
         ego = sim.spawn_ego()
-        grp = GlobalRoutePlanner(sim.map, cfg.route.sampling_resolution)
+        geo = vehicle_geometry(ego)
+        print("vehicle:", {k: (round(v, 3) if isinstance(v, float) else v) for k, v in geo.items()})
+
         goal = sim.map.get_spawn_points()[cfg.route.goal_index].location
-        route = grp.trace_route(ego.get_location(), goal)
-        xy, ryaw = route_arrays(route)
-        print(f"route: {len(route)} waypoints")
+        route, path = plan_reference(sim.map, cfg, ego.get_location(), goal)
+        prof = plan_speed(path, cfg, v_start=CREEP_SPEED)
+        save_reference(log.dir, path, prof)
+        print(f"path {path.length:.1f} m")
+        for s in np.arange(0.0, path.length, 2.0):
+            p = path.position(s)
+            sim.world.debug.draw_point(carla.Location(x=p[0], y=p[1], z=0.3), size=0.08,
+                                       color=carla.Color(0, 200, 255), life_time=200.0)
 
-        for wp, _ in route:  # draw the reference path in the sim window
-            sim.world.debug.draw_point(wp.transform.location + carla.Location(z=0.3),
-                                       size=0.08, color=carla.Color(0, 200, 255), life_time=200.0)
-
-        agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
-                           opt_dict={"ignore_traffic_lights": True, "ignore_stop_signs": True})
-        agent.set_global_plan(route, stop_waypoint_creation=True, clean_queue=True)
+        if ctrl == "stanley":
+            stanley = StanleyController(
+                VehicleParams(wheelbase=geo["wheelbase"], max_steer=geo["max_steer"]),
+                StanleyGains(k=cfg.control.stanley_k, k_soft=cfg.control.stanley_k_soft))
+            pid = LongitudinalPid(PidGains(kp=cfg.control.pid_kp, ki=cfg.control.pid_ki,
+                                           kff=cfg.control.pid_kff, i_max=cfg.control.pid_i_max))
+        else:
+            agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
+                               opt_dict={"ignore_traffic_lights": True, "ignore_stop_signs": True})
+            agent.set_global_plan(route, stop_waypoint_creation=True, clean_queue=True)
 
         if cfg.run.record:
             sim.client.start_recorder(f"{log.run_id}.log")
 
-        idx, reached, tick = 0, False, 0
-        lats, speeds = [], []
+        s_front, s_center, reached, tick = 0.0, 0.0, False, 0
+        lat, herr_abs, alat, speeds, s_hist = [], [], [], [], []
         try:
             for tick in range(cfg.run.max_ticks):
-                control = agent.run_step()
+                tf = ego.get_transform()
+                vel = ego.get_velocity()
+                v = math.hypot(vel.x, vel.y)
+                yaw = math.radians(tf.rotation.yaw)
+                cx, cy = tf.location.x, tf.location.y
+
+                fc = path.to_frenet(cx, cy, s_center - 5.0, s_center + 20.0)  # scoring
+                s_center = fc.s
+                herr = wrap_angle(yaw - path.heading(fc.s))
+
+                if ctrl == "stanley":
+                    fx = cx + geo["front_offset"] * math.cos(yaw)
+                    fy = cy + geo["front_offset"] * math.sin(yaw)
+                    out = stanley.compute(path, fx, fy, yaw, v, s_front - 5.0, s_front + 20.0)
+                    s_front, cte_front = out.s, out.cte
+                    s_look = s_front + max(2.0, v * cfg.control.speed_preview_s)
+                    v_ref, a_ref = speed_target(prof, s_front, s_look)
+                    u = pid.step(v_ref, a_ref, v, dt)
+                    control = carla.VehicleControl(throttle=max(u, 0.0), brake=max(-u, 0.0),
+                                                   steer=out.steer)
+                    done = v_ref < 0.05 and v < 0.2  # plan says stop here, and we have stopped
+                else:
+                    control = agent.run_step()
+                    v_ref, cte_front = cfg.route.target_speed_kmh / 3.6, float("nan")
+                    done = agent.done()
+
                 ego.apply_control(control)
                 frame = sim.tick()
 
-                tf, v = ego.get_transform(), ego.get_velocity()
-                speed = math.hypot(v.x, v.y)
-                yaw = math.radians(tf.rotation.yaw)
-                lat, herr, idx = tracking_error(tf.location.x, tf.location.y, yaw, xy, ryaw, idx)
-                lats.append(lat)
-                speeds.append(speed)
-                log.log(dict(frame=frame, t=round(tick * cfg.world.fixed_delta_seconds, 3),
-                             x=tf.location.x, y=tf.location.y, yaw=yaw, speed=speed,
+                acc = ego.get_acceleration()
+                right = tf.get_right_vector()
+                a_lat = acc.x * right.x + acc.y * right.y
+                lat.append(fc.d); herr_abs.append(abs(herr)); alat.append(abs(a_lat))
+                speeds.append(v); s_hist.append(fc.s)
+                log.log(dict(frame=frame, t=round(tick * dt, 3), x=cx, y=cy, yaw=yaw, speed=v,
+                             s=fc.s, v_ref=v_ref, cte_front=cte_front, a_lat=a_lat,
                              steer=control.steer, throttle=control.throttle, brake=control.brake,
-                             lat_err=lat, heading_err=herr, route_idx=idx))
+                             lat_err=fc.d, heading_err=herr, route_idx=-1))
                 follow_spectator(sim.world, tf)
-
-                if agent.done():
+                if done:
                     reached = True
                     break
         finally:
             if cfg.run.record:
                 sim.client.stop_recorder()
 
-    lat_abs = np.abs(lats) if lats else np.array([0.0])
+    s_arr = np.array(s_hist)
+    scored = (s_arr > SCORE_MARGIN_M) & (s_arr < path.length - SCORE_MARGIN_M)
+    if not scored.any():
+        scored[:] = True
+    la = np.abs(np.array(lat))[scored]
+    a_smooth = np.convolve(np.array(alat), np.ones(5) / 5, mode="same")  # 0.25 s moving mean
+    aa = a_smooth[scored]
     summary = dict(
-        run_id=log.run_id, reached_goal=reached, ticks=tick + 1,
-        sim_time_s=round((tick + 1) * cfg.world.fixed_delta_seconds, 2),
-        route_waypoints=len(xy), mean_abs_lat_err_m=round(float(lat_abs.mean()), 3),
-        p95_abs_lat_err_m=round(float(np.percentile(lat_abs, 95)), 3),
-        max_abs_lat_err_m=round(float(lat_abs.max()), 3),
-        mean_speed_mps=round(float(np.mean(speeds)) if speeds else 0.0, 2),
-        recorder_file=f"{log.run_id}.log (server side)" if cfg.run.record else None,
+        run_id=log.run_id, controller=ctrl, reached_goal=reached, ticks=tick + 1,
+        sim_time_s=round((tick + 1) * dt, 2), path_length_m=round(path.length, 1),
+        scored_ticks=int(scored.sum()),
+        mean_abs_lat_err_m=round(float(la.mean()), 3),
+        p95_abs_lat_err_m=round(float(np.percentile(la, 95)), 3),
+        max_abs_lat_err_m=round(float(la.max()), 3),
+        mean_abs_heading_err_deg=round(math.degrees(float(np.mean(np.array(herr_abs)[scored]))), 2),
+        p95_abs_lat_accel=round(float(np.percentile(aa, 95)), 2),
+        max_abs_lat_accel=round(float(aa.max()), 2),
+        mean_speed_mps=round(float(np.mean(speeds)), 2),
+        vehicle=geo,
     )
     log.close(summary)
     for k, val in summary.items():
-        print(f"  {k}: {val}")
+        if k != "vehicle":
+            print(f"  {k}: {val}")
 
 
 if __name__ == "__main__":
