@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(carla_plan LANGUAGES CXX)
+project(carla_plan LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,6 +12,19 @@ endif()
 
 find_package(Eigen3 3.4 REQUIRED NO_MODULE)
 
+# ---- OSQP (QP solver for MPC), fetched and built from source ----------------
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)   # static libs get linked into the Python .so
+include(FetchContent)
+set(OSQP_BUILD_SHARED_LIB OFF CACHE BOOL "" FORCE)
+set(OSQP_BUILD_DEMO_EXE OFF CACHE BOOL "" FORCE)
+set(OSQP_BUILD_UNITTESTS OFF CACHE BOOL "" FORCE)
+set(OSQP_ENABLE_PRINTING OFF CACHE BOOL "" FORCE)
+FetchContent_Declare(osqp
+  GIT_REPOSITORY https://github.com/osqp/osqp.git
+  GIT_TAG v1.0.0
+  GIT_SHALLOW TRUE)
+FetchContent_MakeAvailable(osqp)
+
 # ---- Core library ----------------------------------------------------------
 add_library(carla_plan_core STATIC
   cpp/src/geometry.cpp
@@ -22,7 +35,7 @@ add_library(carla_plan_core STATIC
   cpp/src/control.cpp
 )
 target_include_directories(carla_plan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
-target_link_libraries(carla_plan_core PUBLIC Eigen3::Eigen)
+target_link_libraries(carla_plan_core PUBLIC Eigen3::Eigen osqpstatic)
 target_compile_options(carla_plan_core PRIVATE -Wall -Wextra -Wpedantic)
 set_target_properties(carla_plan_core PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -38,6 +51,7 @@ set(CARLA_PLAN_TESTS
   test_path_smoothing
   test_speed_profile
   test_control
+  test_osqp
 )
 foreach(t IN LISTS CARLA_PLAN_TESTS)
   add_executable(${t} cpp/tests/${t}.cpp)
