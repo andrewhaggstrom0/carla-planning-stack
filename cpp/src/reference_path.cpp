@@ -1,5 +1,6 @@
 #include "carla_plan/reference_path.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -47,6 +48,52 @@ double ReferencePath::curvature(double s) const {
   const double ddx = sx_.d2(s), ddy = sy_.d2(s);
   const double denom = std::pow(dx * dx + dy * dy, 1.5);
   return denom > 1e-12 ? (dx * ddy - dy * ddx) / denom : 0.0;
+}
+
+Eigen::Vector2d ReferencePath::normal(double s) const {
+  const Eigen::Vector2d t = tangent(s);
+  return {-t.y(), t.x()};
+}
+
+double ReferencePath::project(double x, double y, double s_lo, double s_hi) const {
+  s_lo = std::max(0.0, s_lo);
+  s_hi = std::min(length(), s_hi);
+  if (s_hi < s_lo) s_hi = s_lo;
+  const Eigen::Vector2d q(x, y);
+
+  // 1) coarse: nearest knot inside the window (fall back to window midpoint)
+  double best_s = 0.5 * (s_lo + s_hi);
+  double best_d2 = (position(best_s) - q).squaredNorm();
+  for (double sk : s_) {
+    if (sk < s_lo || sk > s_hi) continue;
+    const double d2 = (position(sk) - q).squaredNorm();
+    if (d2 < best_d2) { best_d2 = d2; best_s = sk; }
+  }
+
+  // 2) Newton on f(s) = (p(s) - q) . p'(s) = 0, kept inside the window
+  double s = best_s;
+  for (int it = 0; it < 15; ++it) {
+    const Eigen::Vector2d p = position(s) - q;
+    const Eigen::Vector2d d1(sx_.d1(s), sy_.d1(s));
+    const Eigen::Vector2d d2(sx_.d2(s), sy_.d2(s));
+    const double f = p.dot(d1);
+    const double fp = d1.squaredNorm() + p.dot(d2);
+    if (fp <= 1e-9) break;  // point beyond the centre of curvature; keep coarse answer
+    const double step = f / fp;
+    s = std::clamp(s - step, s_lo, s_hi);
+    if (std::abs(step) < 1e-10) break;
+  }
+  return s;
+}
+
+Frenet ReferencePath::to_frenet(double x, double y, double s_lo, double s_hi) const {
+  const double s = project(x, y, s_lo, s_hi);
+  const Eigen::Vector2d offset = Eigen::Vector2d(x, y) - position(s);
+  return {s, offset.dot(normal(s))};
+}
+
+Eigen::Vector2d ReferencePath::to_cartesian(double s, double d) const {
+  return position(s) + d * normal(s);
 }
 
 }  // namespace carla_plan
