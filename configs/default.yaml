@@ -17,6 +17,8 @@ ego:
 route:
   goal_index: 50              # route starts wherever the ego spawns
   sampling_resolution: 2.0
+  resample_step: 1.0          # m between points fed to the spline
+  smoothing_length: 4.0       # m; kinks shorter than this get rounded off
   target_speed_kmh: 30.0
 
 run:

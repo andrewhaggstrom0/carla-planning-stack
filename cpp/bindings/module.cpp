@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "carla_plan/geometry.hpp"
+#include "carla_plan/path_smoothing.hpp"
 #include "carla_plan/reference_path.hpp"
 
 namespace py = pybind11;
@@ -17,6 +18,10 @@ PYBIND11_MODULE(_core, m) {
 
   m.def("wrap_angle", &carla_plan::wrap_angle, py::arg("angle"),
         "Wrap an angle in radians to [-pi, pi).");
+
+  m.def("resample_polyline", &carla_plan::resample_polyline, py::arg("xs"), py::arg("ys"), py::arg("step"));
+  m.def("smooth_polyline", &carla_plan::smooth_polyline, py::arg("xs"), py::arg("ys"),
+        py::arg("smoothing_length"), py::arg("step") = 1.0);
 
   py::class_<Frenet>(m, "Frenet")
       .def_readonly("s", &Frenet::s)
