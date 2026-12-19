@@ -6,6 +6,7 @@
 
 #include "carla_plan/control.hpp"
 #include "carla_plan/geometry.hpp"
+#include "carla_plan/mpc.hpp"
 #include "carla_plan/path_smoothing.hpp"
 #include "carla_plan/reference_path.hpp"
 #include "carla_plan/speed_profile.hpp"
@@ -119,4 +120,39 @@ PYBIND11_MODULE(_core, m) {
            py::arg("dt"))
       .def("reset", &LongitudinalPid::reset)
       .def_property_readonly("integral", &LongitudinalPid::integral);
+
+  using carla_plan::MpcController;
+  using carla_plan::MpcOutput;
+  using carla_plan::MpcParams;
+
+  py::class_<MpcParams>(m, "MpcParams")
+      .def(py::init<>())
+      .def_readwrite("horizon", &MpcParams::horizon)
+      .def_readwrite("dt", &MpcParams::dt)
+      .def_readwrite("ctrl_dt", &MpcParams::ctrl_dt)
+      .def_readwrite("q_ey", &MpcParams::q_ey)
+      .def_readwrite("q_epsi", &MpcParams::q_epsi)
+      .def_readwrite("q_terminal", &MpcParams::q_terminal)
+      .def_readwrite("r_delta", &MpcParams::r_delta)
+      .def_readwrite("r_rate", &MpcParams::r_rate)
+      .def_readwrite("max_steer_rate", &MpcParams::max_steer_rate)
+      .def_readwrite("v_min", &MpcParams::v_min);
+
+  py::class_<MpcOutput>(m, "MpcOutput")
+      .def_readonly("steer", &MpcOutput::steer)
+      .def_readonly("delta", &MpcOutput::delta)
+      .def_readonly("ey", &MpcOutput::ey)
+      .def_readonly("epsi", &MpcOutput::epsi)
+      .def_readonly("s", &MpcOutput::s)
+      .def_readonly("solved", &MpcOutput::solved)
+      .def_readonly("solve_ms", &MpcOutput::solve_ms)
+      .def_readonly("deltas", &MpcOutput::deltas)
+      .def_readonly("pred_ey", &MpcOutput::pred_ey);
+
+  py::class_<MpcController>(m, "MpcController")
+      .def(py::init<VehicleParams, MpcParams>(), py::arg("vehicle"), py::arg("params"))
+      .def("compute", &MpcController::compute, py::arg("path"), py::arg("profile"),
+           py::arg("rear_x"), py::arg("rear_y"), py::arg("yaw"), py::arg("v"), py::arg("s_lo"),
+           py::arg("s_hi"))
+      .def("reset", &MpcController::reset);
 }

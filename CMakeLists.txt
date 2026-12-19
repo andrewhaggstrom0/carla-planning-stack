@@ -33,6 +33,7 @@ add_library(carla_plan_core STATIC
   cpp/src/path_smoothing.cpp
   cpp/src/speed_profile.cpp
   cpp/src/control.cpp
+  cpp/src/mpc.cpp
 )
 target_include_directories(carla_plan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
 target_link_libraries(carla_plan_core PUBLIC Eigen3::Eigen osqpstatic)
@@ -52,6 +53,7 @@ set(CARLA_PLAN_TESTS
   test_speed_profile
   test_control
   test_osqp
+  test_mpc
 )
 foreach(t IN LISTS CARLA_PLAN_TESTS)
   add_executable(${t} cpp/tests/${t}.cpp)
