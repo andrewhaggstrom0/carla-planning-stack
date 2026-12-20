@@ -68,6 +68,8 @@ class TrackerConfig:
     idm_b: float = 2.0             # m/s^2 IDM comfortable deceleration
     idm_v0: float = 20.0           # m/s  high on purpose: the speed profile owns free-road speed
     idm_preview: float = 1.0       # s    IDM speed this far ahead caps the planner's desired speed
+    v_ref_accel: float = 2.0       # m/s^2 } slew limits on the speed reference handed to the PID:
+    v_ref_decel: float = 3.0       # m/s^2 } replans can step the 0.5 s preview (emergency bypasses)
     junction_stop_gap: float = 1.0 # m    front bumper stops this far before a junction entry
     standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
     # --- lanes (Step 7, used only when a LaneMap is given) ---
@@ -434,6 +436,19 @@ class PlannerTracker:
                     break
         return best
 
+    def _slew_v_ref(self, v_ref, dt):
+        """Rate-limit the speed reference. A replan that swaps to another plan can step the 0.5 s
+        preview by 0.4-1.8 m/s in one tick (seen approaching junctions and stopping at the goal);
+        the PID would turn that into a jolt. Emergencies and stand-still holds pass unchanged."""
+        prev = getattr(self, "_v_ref_prev", None)
+        if prev is None or getattr(self, "emergency", False) or getattr(self, "standstill", False):
+            self._v_ref_prev = v_ref
+            return v_ref
+        c = self.cfg
+        v_ref = min(max(v_ref, prev - c.v_ref_decel * dt), prev + c.v_ref_accel * dt)
+        self._v_ref_prev = v_ref
+        return v_ref
+
     def _lattice_copy(self, d_targets, durations):
         params = LatticeParams()
         params.d_targets = list(d_targets)
@@ -603,6 +618,7 @@ class PlannerTracker:
             v_win = np.interp(times, self.arr[:, T_], self.arr[:, V_])
             k = int(np.argmin(v_win))
             v_ref = float(v_win[k])
+            v_ref = self._slew_v_ref(v_ref, dt)
             a_ref = float(np.interp(times[k], self.arr[:, T_], self.arr[:, A_]))
         else:
             v_ref, a_ref = 0.0, 0.0

@@ -20,7 +20,7 @@ SCENARIOS = {
     "crossing": ["scenario.obstacle=crossing"],
 }
 COLS = ["scenario", "goal", "time_s", "collisions", "min_clear_m", "a_lon_max", "a_lon_rms",
-        "jerk_p95", "jerk_max", "a_lat_p95", "a_lat_max", "failed", "emerg",
+        "jerk_p95", "jerk_max", "a_ref_max", "jerk_ref_p95", "a_lat_p95", "a_lat_max", "failed", "emerg",
         "lane_changes", "yields", "yield_s"]
 
 
@@ -50,10 +50,27 @@ def tick_log(run_dir):
     return None
 
 
+def _deriv_stats(t, v):
+    """Smoothed (0.25 s moving average) accel and jerk of a speed signal, edges dropped."""
+    dt = float(np.median(np.diff(t)))
+    w = max(1, int(round(0.25 / dt)))
+    k = np.ones(w) / w
+    a = np.convolve(np.gradient(np.convolve(v, k, mode="same"), t), k, mode="same")
+    j = np.gradient(a, t)
+    core = slice(w, len(t) - w)
+    return a[core], j[core]
+
+
 def comfort(log):
+    """Measured comfort (from speed: includes plant artifacts such as CARLA's launch jolt and the
+    stick-then-lunge near 5.5 m/s) and commanded comfort (from v_ref: what our stack asked for)."""
     nan = float("nan")
     if log is None or len(log["t"]) < 10:
-        return dict(a_lon_max=nan, a_lon_rms=nan, jerk_p95=nan, jerk_max=nan)
+        return dict(a_lon_max=nan, a_lon_rms=nan, jerk_p95=nan, jerk_max=nan, a_ref_max=nan, jerk_ref_p95=nan)
+    out = {}
+    if "v_ref" in log:
+        ar, jr = _deriv_stats(log["t"], log["v_ref"])
+        out = dict(a_ref_max=float(np.max(np.abs(ar))), jerk_ref_p95=float(np.percentile(np.abs(jr), 95)))
     t, v = log["t"], log["speed"]
     dt = float(np.median(np.diff(t)))
     w = max(1, int(round(0.25 / dt)))
@@ -63,8 +80,9 @@ def comfort(log):
     j = np.gradient(a, t)
     core = slice(w, len(t) - w)                 # drop the smoothing edges
     a, j = a[core], j[core]
-    return dict(a_lon_max=float(np.max(np.abs(a))), a_lon_rms=float(np.sqrt(np.mean(a ** 2))),
-                jerk_p95=float(np.percentile(np.abs(j), 95)), jerk_max=float(np.max(np.abs(j))))
+    out.update(a_lon_max=float(np.max(np.abs(a))), a_lon_rms=float(np.sqrt(np.mean(a ** 2))),
+               jerk_p95=float(np.percentile(np.abs(j), 95)), jerk_max=float(np.max(np.abs(j))))
+    return out
 
 
 def behavior(summ):
@@ -109,9 +127,23 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--controller", default="planner")
     ap.add_argument("--only", default=",".join(SCENARIOS))
+    ap.add_argument("--recompute", action="store_true",
+                    help="re-derive comfort columns from the runs listed in the existing CSV (no CARLA)")
     args = ap.parse_args()
-    rows = [run(args.controller, n, SCENARIOS[n]) for n in args.only.split(",")]
     out = Path("runs") / f"eval_{args.controller}.csv"
+    if args.recompute:
+        rows = []
+        for r in csv.DictReader(open(out)):
+            r = {k: v for k, v in r.items()}
+            r.update(comfort(tick_log(Path("runs") / r["run_dir"])))
+            for k in COLS:
+                try:
+                    r[k] = float(r[k]) if k not in ("scenario", "goal") else r[k]
+                except (TypeError, ValueError, KeyError):
+                    pass
+            rows.append(r)
+    else:
+        rows = [run(args.controller, n, SCENARIOS[n]) for n in args.only.split(",")]
     with open(out, "w", newline="") as fh:
         w = csv.DictWriter(fh, fieldnames=COLS + ["run_dir"])
         w.writeheader()
