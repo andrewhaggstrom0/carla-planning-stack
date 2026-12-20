@@ -20,6 +20,15 @@ struct FeasibilityLimits {
   double d_max = 4.5;
 };
 
+// Lane-aware lateral bounds that change along the route (Step 7): at route arc length s the
+// planned d must stay within [lo(s), hi(s)] (linear interpolation, clamped at the ends).
+// Empty = not used (only FeasibilityLimits::d_min / d_max apply).
+struct Corridor {
+  std::vector<double> s, lo, hi;
+  bool empty() const { return s.empty(); }
+  void bounds(double s_query, double& lo_out, double& hi_out) const;
+};
+
 // Werling-style cost: lateral and longitudinal parts, each = jerk + time + target-deviation terms,
 // plus a proximity term for passing close to obstacles.
 struct CostWeights {
@@ -50,11 +59,12 @@ struct Evaluation {
 // brake for it after its horizon ends. Stopping candidates pay no speed-deviation cost.
 // predictions (optional): obstacles on the same time grid; a candidate that comes within
 // CollisionParams::safety_margin of one is rejected, closer than soft_distance pays k_proximity.
+// corridor (optional): s-dependent lateral bounds; leaving them is Reject::LateralBound.
 Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
                     const FeasibilityLimits& lim, const CostWeights& w,
                     double s_stop = std::numeric_limits<double>::quiet_NaN(),
                     const std::vector<Prediction>& predictions = {},
-                    const CollisionParams& cp = {});
+                    const CollisionParams& cp = {}, const Corridor& corridor = {});
 
 struct PlanResult {
   std::vector<Trajectory> candidates;
@@ -67,6 +77,7 @@ struct PlanResult {
 PlanResult plan(const FrenetPlanner& planner, const ReferencePath& path, const FrenetState& start,
                 double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w,
                 double s_stop = std::numeric_limits<double>::quiet_NaN(),
-                const std::vector<Prediction>& predictions = {}, const CollisionParams& cp = {});
+                const std::vector<Prediction>& predictions = {}, const CollisionParams& cp = {},
+                const Corridor& corridor = {});
 
 }  // namespace carla_plan

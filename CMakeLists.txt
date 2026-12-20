@@ -64,6 +64,7 @@ set(CARLA_PLAN_TESTS
   test_trajectory_selection
     test_prediction
     test_collision
+    test_corridor
 )
 foreach(t IN LISTS CARLA_PLAN_TESTS)
   add_executable(${t} cpp/tests/${t}.cpp)

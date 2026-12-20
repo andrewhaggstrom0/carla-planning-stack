@@ -12,6 +12,7 @@
   using carla_plan::TrajectoryPoint;
   // ---------------- prediction + collision checking (Step 6) ----------------
   using carla_plan::CollisionParams;
+  using carla_plan::Corridor;
   using carla_plan::MotionModel;
   using carla_plan::ObstacleState;
   using carla_plan::PredictedPose;
@@ -192,6 +193,26 @@
       .def_readwrite("safety_margin", &CollisionParams::safety_margin)
       .def_readwrite("soft_distance", &CollisionParams::soft_distance);
 
+  // ---------------- lane-aware corridor (Step 7) ----------------
+  py::class_<Corridor>(m, "Corridor")
+      .def(py::init([](std::vector<double> s, std::vector<double> lo, std::vector<double> hi) {
+             if (s.size() != lo.size() || s.size() != hi.size())
+               throw py::value_error("Corridor: s, lo, hi must have the same length");
+             for (std::size_t i = 1; i < s.size(); ++i)
+               if (!(s[i] > s[i - 1])) throw py::value_error("Corridor: s must be strictly increasing");
+             return Corridor{std::move(s), std::move(lo), std::move(hi)};
+           }),
+           py::arg("s") = std::vector<double>{}, py::arg("lo") = std::vector<double>{},
+           py::arg("hi") = std::vector<double>{})
+      .def_readonly("s", &Corridor::s)
+      .def_readonly("lo", &Corridor::lo)
+      .def_readonly("hi", &Corridor::hi)
+      .def("bounds", [](const Corridor& c, double s) {
+        double lo = 0.0, hi = 0.0;
+        c.bounds(s, lo, hi);
+        return py::make_tuple(lo, hi);
+      }, py::arg("s"));
+
   py::class_<PlanResult>(m, "PlanResult")
       .def_readonly("candidates", &PlanResult::candidates)  // copies all candidates: plots only
       .def_readonly("evals", &PlanResult::evals)
@@ -205,4 +226,4 @@
   m.def("plan", &carla_plan::plan, py::arg("planner"), py::arg("path"), py::arg("start"),
         py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"),
         py::arg("s_stop") = nan, py::arg("predictions") = std::vector<Prediction>{},
-        py::arg("collision") = CollisionParams{});
+        py::arg("collision") = CollisionParams{}, py::arg("corridor") = Corridor{});
