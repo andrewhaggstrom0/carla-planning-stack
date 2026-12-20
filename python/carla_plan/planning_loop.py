@@ -26,6 +26,7 @@ from ._core import (IdmParams, idm_rollout, CollisionParams, Corridor, CostWeigh
 from .routing import desired_speed
 import os as _os
 from .behavior import BehaviorFSM, LaneGap, LaneOption, Observation, State
+from .junctions import junction_spans, next_junction
 _BDEBUG = _os.environ.get("BEHAVIOR_DEBUG") == "1"
 
 T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_array()
@@ -67,6 +68,7 @@ class TrackerConfig:
     idm_b: float = 2.0             # m/s^2 IDM comfortable deceleration
     idm_v0: float = 20.0           # m/s  high on purpose: the speed profile owns free-road speed
     idm_preview: float = 1.0       # s    IDM speed this far ahead caps the planner's desired speed
+    junction_stop_gap: float = 1.0 # m    front bumper stops this far before a junction entry
     standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
     # --- lanes (Step 7, used only when a LaneMap is given) ---
     lane_encroach: float = 0.5     # m we may cross a line into an ONCOMING lane (nudge past a car)
@@ -155,6 +157,8 @@ class PlannerTracker:
             # in time, without crawling toward one that is still a full horizon away
             v_des = desired_speed(self.prof, st.s, st.s_d, min(self.lattice.durations))
             v_des = min(v_des, v_lead)   # never aim faster than a car we are stuck behind
+            if self.directive is not None:
+                v_des = min(v_des, self.directive.v_cap)   # junction approach / yield cap
             t0 = time.perf_counter()
             r = plan(planner, self.path, st, v_des, d_ref, self.limits, self.weights,
                      s_stop, self.predictions, self.collision, corridor)
@@ -368,6 +372,16 @@ class PlannerTracker:
                 return None
             return LaneOption(centre[k], gaps[k])
 
+        # junctions (7.5): next entry stop line, are we inside, when crossing traffic reaches us
+        if not hasattr(self, "_jspans"):
+            self._jspans = junction_spans(list(lm.s), [bool(x) for x in lm.junction])
+        nj = next_junction(self._jspans, meas.s)
+        in_jct = bool(lm.junction[i])
+        j_stop, t_conf = INF, INF
+        if nj is not None:
+            j_stop = nj[0] - c.junction_stop_gap - (cp.rear_to_center + half_len)
+            if in_jct or j_stop - meas.s < 40.0:
+                t_conf = self._junction_conflict(nj[0], nj[1])
         own_lane_end = INF
         if k_car != 0:
             for sv in np.arange(meas.s, min(meas.s + 60.0, self.path.length), 2.0):
@@ -380,6 +394,7 @@ class PlannerTracker:
                         left=option(k_car - 1), right=option(k_car + 1), route_d=centre[0],
                         lead_gap=lead_gap, lead_v=lead_v, blocker_gap=blocker_gap,
                         blocker_stop_s=blocker_stop, own_lane_end=own_lane_end,
+                        junction_stop_s=j_stop, in_junction=in_jct, conflict_time=t_conf,
                         planner_emergency=bool(getattr(self, "emergency", False)))
         n_log = len(self.fsm.log)
         d = self.fsm.step(o)
@@ -392,6 +407,32 @@ class PlannerTracker:
         ticks = self.stats.setdefault("behavior_replans", {})
         ticks[d.state.value] = ticks.get(d.state.value, 0) + 1
         return d
+
+    def _junction_conflict(self, s_in, s_out):
+        """Seconds until any vehicle is predicted inside our lane's stretch through the junction
+        (0 if one is there now, inf if none within the prediction horizon). Vehicles driving
+        along our lane in our direction (leads, followers) are IDM's business and are skipped."""
+        lm, best = self.lane_map, float("inf")
+        lo, hi = max(0.0, s_in - 30.0), min(self.path.length, s_out + 30.0)
+        for pr in self.predictions:
+            q0, q1 = pr.poses[0], pr.poses[1]
+            f0 = self.path.to_frenet(q0.x, q0.y, lo, hi)
+            k0 = lm.index(f0.s)
+            moved = np.hypot(q1.x - q0.x, q1.y - q0.y) > 0.02
+            yaw0 = np.arctan2(q1.y - q0.y, q1.x - q0.x) if moved else getattr(q0, "yaw", None)
+            if yaw0 is not None:          # standing still: fall back to its pose's yaw
+                hdg = yaw0 - self.path.heading(f0.s)
+                aligned = abs(np.arctan2(np.sin(hdg), np.cos(hdg))) < np.radians(30.0)
+                if aligned and abs(f0.d - float(lm.d_center[k0])) < float(lm.width[k0]) / 2.0:
+                    continue
+            for q in pr.poses:
+                f = self.path.to_frenet(q.x, q.y, lo, hi)
+                k = lm.index(f.s)
+                if (s_in - pr.length / 2.0 - 2.0 <= f.s <= s_out + pr.length / 2.0 + 2.0 and
+                        abs(f.d - float(lm.d_center[k])) < float(lm.width[k]) / 2.0 + pr.width / 2.0):
+                    best = min(best, q.t - q0.t)
+                    break
+        return best
 
     def _lattice_copy(self, d_targets, durations):
         params = LatticeParams()

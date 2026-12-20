@@ -23,6 +23,9 @@ class State(str, Enum):
     CHANGE_RIGHT = "ChangeRight"
     STOP_FOR_OBSTACLE = "StopForObstacle"
     EMERGENCY_STOP = "EmergencyStop"
+    JUNCTION_APPROACH = "JunctionApproach"
+    JUNCTION_YIELD = "JunctionYield"
+    JUNCTION_CROSS = "JunctionCross"
 
 
 @dataclass
@@ -56,6 +59,9 @@ class Observation:
     blocker_gap: float = INF              # stopped obstacle in our lane
     blocker_stop_s: float = INF           # route s to stop at behind it
     own_lane_end: float = INF             # m until our current lane ends (INF on the route lane)
+    junction_stop_s: float = INF          # route s of the stop line before the next junction
+    in_junction: bool = False
+    conflict_time: float = INF            # s until crossing traffic reaches our path through it
     planner_emergency: bool = False
 
 
@@ -79,6 +85,11 @@ class BehaviorParams:
     stop_commit: float = 15.0        # m   } commit to stopping for a blocker only within
     b_comfort: float = 2.0           # m/s^2 } v^2/(2 b) + stop_commit; farther out keep driving
     lane_end_urgent: float = 40.0    # m   our lane ends within this -> return without settling
+    junction_range: float = 30.0     # m   stop line closer than this -> junction logic
+    v_junction: float = 5.0          # m/s approach / yield speed cap
+    critical_gap: float = 4.5        # s   accept the junction if no conflict sooner than this
+    accept_hold: float = 0.5         # s   from Yield, the gap must stay acceptable this long
+    commit_margin: float = 2.0       # m   commit when within v^2/(2 b_comfort) + this of the line
 
 
 @dataclass
@@ -88,6 +99,7 @@ class Directive:
     lanes: List[float]               # lane centres the planner's corridor may use
     s_stop: float = INF
     reason: str = ""
+    v_cap: float = INF               # speed cap (junction approach / yield)
 
 
 def gap_ok(g: LaneGap, v: float, p: BehaviorParams, scale: float = 1.0) -> Tuple[bool, str]:
@@ -111,6 +123,8 @@ class BehaviorFSM:
         self._lane_t0 = 0.0          # when we settled in the current lane
         self._slow_since: Optional[float] = None
         self._quiet_since: Optional[float] = None
+        self._ok_since: Optional[float] = None
+        self._inside = False         # JunctionCross: have we been inside the junction yet
 
     # -- helpers --------------------------------------------------------------------------------
     def _go(self, t: float, new: State, reason: str) -> None:
@@ -150,7 +164,12 @@ class BehaviorFSM:
         if self.state in (State.CHANGE_LEFT, State.CHANGE_RIGHT):
             return self._continue_change(o)
 
-        # 3. a reason to pass?
+        # 3. junctions: approach slowly, yield at the line until the gap is acceptable, commit
+        jd = self._junction(o)
+        if jd is not None:
+            return jd
+
+        # 4. a reason to pass?
         slow = o.lead_gap < p.follow_range and o.lead_v < o.v_des - p.overtake_dv
         if slow:
             if self._slow_since is None:
@@ -187,6 +206,50 @@ class BehaviorFSM:
             self._go(o.t, State.LANE_FOLLOW,
                      "obstacle ahead, waiting for a lane change" if blocked else "lane clear")
         return self._keep_lane(o)
+
+    def _junction(self, o: Observation) -> Optional[Directive]:
+        p, own = self.p, o.own.d_center
+        # a stopped car only sets a stop line here once we would have to start braking for it
+        near = o.blocker_gap < o.v ** 2 / (2.0 * p.b_comfort) + p.stop_commit
+        b_stop = o.blocker_stop_s if near else INF
+        if self.state == State.JUNCTION_CROSS:
+            if o.in_junction:
+                self._inside = True
+            if o.in_junction or not self._inside:      # committed: drive through, never stop inside
+                return Directive(self.state, own, [own], b_stop, "crossing")
+            self._go(o.t, State.LANE_FOLLOW, "junction cleared")   # no lane change: keep the settle clock
+            self._inside = False
+        if o.in_junction:                              # inside without a decision (e.g. started there)
+            self._inside = True
+            self._go(o.t, State.JUNCTION_CROSS, "already in junction")
+            return Directive(self.state, own, [own], b_stop, "crossing")
+        if abs(own - o.route_d) > p.same_lane_tol:    # off the route's lane: get back first
+            self._ok_since = None
+            return None
+        dist = o.junction_stop_s - o.s
+        if not dist < p.junction_range:
+            self._ok_since = None
+            return None
+        ok_now = o.conflict_time >= p.critical_gap
+        if ok_now:
+            if self._ok_since is None:
+                self._ok_since = o.t
+        else:
+            self._ok_since = None
+        hold = p.accept_hold if self.state == State.JUNCTION_YIELD else 0.0
+        ok = ok_now and o.t - self._ok_since >= hold - 1e-9
+        if ok and dist < o.v ** 2 / (2.0 * p.b_comfort) + p.commit_margin:
+            self._inside = False
+            self._go(o.t, State.JUNCTION_CROSS,
+                     f"gap accepted ({o.conflict_time:.1f} s)" if math.isfinite(o.conflict_time)
+                     else "no crossing traffic")
+            return Directive(self.state, own, [own], b_stop, "crossing")
+        if ok:
+            self._go(o.t, State.JUNCTION_APPROACH, "approaching junction")
+            return Directive(self.state, own, [own], b_stop, "approach", p.v_junction)
+        self._go(o.t, State.JUNCTION_YIELD, f"yield: traffic in {o.conflict_time:.1f} s")
+        return Directive(self.state, own, [own], min(o.junction_stop_s, b_stop), "yield",
+                         p.v_junction)
 
     def _continue_change(self, o: Observation) -> Directive:
         p = self.p

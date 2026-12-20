@@ -107,6 +107,7 @@ def spawn_lead_car(sim, path, s, speed_kmh):
     tm.set_synchronous_mode(True)
     car.set_autopilot(True, tm.get_port())
     tm.set_desired_speed(car, float(speed_kmh))
+    tm.ignore_lights_percentage(car, 100.0)   # our stack ignores lights too
     tm.auto_lane_change(car, False)
     tm.ignore_lights_percentage(car, 100.0)
     tm.ignore_signs_percentage(car, 100.0)
