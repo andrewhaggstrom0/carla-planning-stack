@@ -6,9 +6,10 @@
 namespace carla_plan {
 
 Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
-                    const FeasibilityLimits& lim, const CostWeights& w) {
+                    const FeasibilityLimits& lim, const CostWeights& w, double s_stop) {
   Evaluation ev;
   const auto& pts = tr.points;
+  const bool stop = std::isfinite(s_stop);
   for (std::size_t i = 0; i < pts.size(); ++i) {
     const auto& p = pts[i];
     Reject r = Reject::None;
@@ -22,6 +23,10 @@ Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
       r = Reject::LateralAccel;
     } else if (p.d < lim.d_min - 1e-6 || p.d > lim.d_max + 1e-6) {
       r = Reject::LateralBound;
+    } else if (i > 0 && p.s < pts[i - 1].s - 1e-3) {
+      r = Reject::Reverse;  // a stopping quintic squeezed into too short a T backs up
+    } else if (stop && p.s > s_stop + 0.3) {
+      r = Reject::PastStop;
     }
     if (r != Reject::None) {
       ev.reason = r;
@@ -29,8 +34,20 @@ Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
       return ev;
     }
   }
+  if (stop && !tr.stopping) {
+    // a non-stopping plan must still be able to stop for the line after its horizon ends,
+    // otherwise it is a plan that only looks safe because it ends too soon
+    const auto& e = pts.back();
+    const double brake = -lim.a_min;
+    if (brake > 0.0 && e.s + e.v * e.v / (2.0 * brake) > s_stop + 0.3) {
+      ev.reason = Reject::PastStop;
+      ev.bad_index = static_cast<int>(pts.size()) - 1;
+      return ev;
+    }
+  }
   ev.feasible = true;
-  const double dd = tr.d_target - d_ref, dv = tr.v_target - v_desired;
+  const double dd = tr.d_target - d_ref;
+  const double dv = tr.stopping ? 0.0 : tr.v_target - v_desired;
   ev.c_lat = w.k_jerk * tr.lat.squared_jerk_integral() + w.k_time * tr.T + w.k_offset * dd * dd;
   ev.c_lon = w.k_jerk * tr.lon.squared_jerk_integral() + w.k_time * tr.T + w.k_speed * dv * dv;
   ev.cost = w.k_lat * ev.c_lat + w.k_lon * ev.c_lon;
@@ -38,13 +55,14 @@ Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
 }
 
 PlanResult plan(const FrenetPlanner& planner, const ReferencePath& path, const FrenetState& start,
-                double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w) {
+                double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w,
+                double s_stop) {
   PlanResult res;
-  res.candidates = planner.generate(path, start, v_desired);
+  res.candidates = planner.generate(path, start, v_desired, s_stop);
   res.evals.reserve(res.candidates.size());
   double best_cost = std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < res.candidates.size(); ++i) {
-    res.evals.push_back(evaluate(res.candidates[i], v_desired, d_ref, lim, w));
+    res.evals.push_back(evaluate(res.candidates[i], v_desired, d_ref, lim, w, s_stop));
     const auto& ev = res.evals.back();
     if (!ev.feasible) continue;
     ++res.n_feasible;

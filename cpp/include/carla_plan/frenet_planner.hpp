@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <vector>
 
 #include "carla_plan/polynomial.hpp"
@@ -25,7 +26,8 @@ struct TrajectoryPoint {
 
 struct Trajectory {
   double d_target = 0.0, v_target = 0.0, T = 0.0;  // the lattice sample that produced it
-  PolyTrajectory lat, lon;                          // d(t) quintic, s(t) quartic on [0, T]
+  bool stopping = false;                            // s(t) is a quintic that stops at s_stop
+  PolyTrajectory lat, lon;                          // d(t) quintic, s(t) quartic/quintic on [0, T]
   std::vector<TrajectoryPoint> points;              // sampled every dt over the full horizon
 };
 
@@ -33,6 +35,9 @@ struct LatticeParams {
   std::vector<double> d_targets{-3.5, -1.0, 0.0, 1.0, 3.5};  // m, absolute offsets from the path
   std::vector<double> durations{3.0, 4.0, 5.0};             // s, time to reach the target
   std::vector<double> speed_deltas{-3.0, -1.5, 0.0};        // m/s added to the desired speed
+  std::vector<double> stop_durations{3.0, 4.0, 5.0, 6.0, 7.0, 8.0};  // s, stopping maneuvers
+                                    // (a quintic that must END at the line needs longer T than a
+                                    //  speed change to stay comfortable; T > horizon is fine)
   double horizon = 5.0;                                     // s, every trajectory spans this long
   double dt = 0.1;                                          // s between points
 };
@@ -48,8 +53,11 @@ class FrenetPlanner {
 
   // One trajectory per (d_target, duration, speed target). Each starts exactly at `start`;
   // after its duration T it holds d = d_target and v = v_target to the end of the horizon.
+  // If s_stop is finite, also one STOPPING trajectory per (d_target, stop duration): a quintic
+  // s(t) that arrives at s_stop with zero speed and acceleration, then stays there.
   std::vector<Trajectory> generate(const ReferencePath& path, const FrenetState& start,
-                                   double v_desired) const;
+                                   double v_desired,
+                                   double s_stop = std::numeric_limits<double>::quiet_NaN()) const;
 
   const LatticeParams& params() const { return p_; }
 

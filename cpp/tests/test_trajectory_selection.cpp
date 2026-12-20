@@ -117,3 +117,34 @@ TEST(Selection, HardBrakingIsRejectedByAccelLimit) {
   }
   EXPECT_TRUE(saw_accel_reject);
 }
+
+TEST(Stopping, StopsExactlyAtTheStopLineAndNeverPassesIt) {
+  // goal 30 m ahead at 8 m/s: keeping speed would overrun it; the planner must stop on the line
+  FrenetPlanner planner(LatticeParams{});
+  const double s_stop = 40.0;  // car at s = 10
+  auto r = plan(planner, straight_x(), cruising(8.0), 8.0, 0.0, {}, {}, s_stop);
+  ASSERT_GE(r.best, 0);
+  const auto& b = best(r);
+  EXPECT_TRUE(b.stopping);
+  EXPECT_NEAR(b.d_target, 0.0, 1e-12);
+  EXPECT_NEAR(b.lon.x(b.T), s_stop, 1e-6);  // the maneuver ends ON the line...
+  EXPECT_NEAR(b.lon.dx(b.T), 0.0, 1e-6);    // ...at rest (may finish after the 5 s horizon)
+  for (const auto& p : b.points) EXPECT_LE(p.s, s_stop + 1e-6);
+  for (std::size_t i = 0; i < r.candidates.size(); ++i)  // full-speed keepers all overrun
+    if (!r.candidates[i].stopping && r.candidates[i].v_target == 8.0)
+      EXPECT_EQ(r.evals[i].reason, Reject::PastStop);
+}
+
+TEST(Stopping, AddsOneStopCandidatePerLateralTargetAndStopDuration) {
+  FrenetPlanner planner(LatticeParams{});
+  auto with = planner.generate(straight_x(), cruising(8.0), 8.0, 60.0);
+  auto without = planner.generate(straight_x(), cruising(8.0), 8.0);
+  EXPECT_EQ(with.size(), without.size() + 5u * 6u);
+}
+
+TEST(Stopping, TooCloseToStopComfortablyIsRejectedNotReversed) {
+  // 8 m/s and the line 5 m ahead: every stop needs > 4 m/s^2 or backs up -> nothing feasible
+  FrenetPlanner planner(LatticeParams{});
+  auto r = plan(planner, straight_x(), cruising(8.0), 8.0, 0.0, {}, {}, 15.0);
+  EXPECT_EQ(r.best, -1);
+}

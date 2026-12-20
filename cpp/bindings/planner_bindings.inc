@@ -6,9 +6,11 @@
   using carla_plan::FrenetState;
   using carla_plan::LatticeParams;
   using carla_plan::PlanResult;
+  using carla_plan::PolyTrajectory;
   using carla_plan::Reject;
   using carla_plan::Trajectory;
   using carla_plan::TrajectoryPoint;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
 
   py::class_<FrenetState>(m, "FrenetState")
       .def(py::init([](double s, double s_d, double s_dd, double d, double d_d, double d_dd) {
@@ -38,10 +40,21 @@
       .def_readonly("v", &TrajectoryPoint::v)
       .def_readonly("a", &TrajectoryPoint::a);
 
+  py::class_<PolyTrajectory>(m, "PolyTrajectory")
+      .def("x", &PolyTrajectory::x, py::arg("t"))
+      .def("dx", &PolyTrajectory::dx, py::arg("t"))
+      .def("ddx", &PolyTrajectory::ddx, py::arg("t"))
+      .def("dddx", &PolyTrajectory::dddx, py::arg("t"))
+      .def_property_readonly("duration", &PolyTrajectory::duration)
+      .def("squared_jerk_integral", &PolyTrajectory::squared_jerk_integral);
+
   py::class_<Trajectory>(m, "Trajectory")
+      .def_readonly("lat", &Trajectory::lat)   // d(t) quintic: lets a replan start exactly on this plan
+      .def_readonly("lon", &Trajectory::lon)   // s(t) quartic (or quintic if stopping)
       .def_readonly("d_target", &Trajectory::d_target)
       .def_readonly("v_target", &Trajectory::v_target)
       .def_readonly("T", &Trajectory::T)
+      .def_readonly("stopping", &Trajectory::stopping)
       .def_readonly("points", &Trajectory::points)
       // N x 9 numpy array: t, s, d, x, y, yaw, kappa, v, a  (one copy, cheap to plot or to feed MPC)
       .def("as_array", [](const Trajectory& tr) {
@@ -61,13 +74,14 @@
       .def_readwrite("d_targets", &LatticeParams::d_targets)
       .def_readwrite("durations", &LatticeParams::durations)
       .def_readwrite("speed_deltas", &LatticeParams::speed_deltas)
+      .def_readwrite("stop_durations", &LatticeParams::stop_durations)
       .def_readwrite("horizon", &LatticeParams::horizon)
       .def_readwrite("dt", &LatticeParams::dt);
 
   py::class_<FrenetPlanner>(m, "FrenetPlanner")
       .def(py::init<LatticeParams>(), py::arg("params"))
       .def("generate", &FrenetPlanner::generate, py::arg("path"), py::arg("start"),
-           py::arg("v_desired"));
+           py::arg("v_desired"), py::arg("s_stop") = nan);
 
   m.def("cartesian_to_frenet_state", &carla_plan::cartesian_to_frenet_state, py::arg("path"),
         py::arg("x"), py::arg("y"), py::arg("yaw"), py::arg("v"), py::arg("a"), py::arg("s_lo"),
@@ -98,7 +112,9 @@
       .value("ACCEL", Reject::Accel)
       .value("CURVATURE", Reject::Curvature)
       .value("LATERAL_ACCEL", Reject::LateralAccel)
-      .value("LATERAL_BOUND", Reject::LateralBound);
+      .value("LATERAL_BOUND", Reject::LateralBound)
+      .value("REVERSE", Reject::Reverse)
+      .value("PAST_STOP", Reject::PastStop);
 
   py::class_<Evaluation>(m, "Evaluation")
       .def_readonly("feasible", &Evaluation::feasible)
@@ -109,7 +125,7 @@
       .def_readonly("c_lon", &Evaluation::c_lon);
 
   py::class_<PlanResult>(m, "PlanResult")
-      .def_readonly("candidates", &PlanResult::candidates)  // copies all 45: use for plots only
+      .def_readonly("candidates", &PlanResult::candidates)  // copies all candidates: plots only
       .def_readonly("evals", &PlanResult::evals)
       .def_readonly("best", &PlanResult::best)
       .def_readonly("n_feasible", &PlanResult::n_feasible)
@@ -119,4 +135,5 @@
       });
 
   m.def("plan", &carla_plan::plan, py::arg("planner"), py::arg("path"), py::arg("start"),
-        py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"));
+        py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"),
+        py::arg("s_stop") = nan);

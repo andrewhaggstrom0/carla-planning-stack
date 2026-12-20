@@ -1,5 +1,6 @@
 #pragma once
 
+#include <limits>
 #include <vector>
 
 #include "carla_plan/frenet_planner.hpp"
@@ -27,7 +28,7 @@ struct CostWeights {
   double k_lon = 1.0;     // weight of the longitudinal part
 };
 
-enum class Reject { None = 0, Speed, Accel, Curvature, LateralAccel, LateralBound };
+enum class Reject { None = 0, Speed, Accel, Curvature, LateralAccel, LateralBound, Reverse, PastStop };
 
 struct Evaluation {
   bool feasible = false;
@@ -37,8 +38,11 @@ struct Evaluation {
   double c_lat = 0.0, c_lon = 0.0;  // the two parts, before k_lat / k_lon weighting
 };
 
+// s_stop (optional): no candidate may pass it, and a non-stopping candidate must still be able to
+// brake for it after its horizon ends. Stopping candidates pay no speed-deviation cost.
 Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
-                    const FeasibilityLimits& lim, const CostWeights& w);
+                    const FeasibilityLimits& lim, const CostWeights& w,
+                    double s_stop = std::numeric_limits<double>::quiet_NaN());
 
 struct PlanResult {
   std::vector<Trajectory> candidates;
@@ -49,6 +53,7 @@ struct PlanResult {
 
 // Generate the lattice, evaluate every candidate, keep the cheapest feasible one.
 PlanResult plan(const FrenetPlanner& planner, const ReferencePath& path, const FrenetState& start,
-                double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w);
+                double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w,
+                double s_stop = std::numeric_limits<double>::quiet_NaN());
 
 }  // namespace carla_plan
