@@ -332,6 +332,9 @@ def main():
             obstacle_stop_replans=st["obstacle_stops"], emergency_ticks=st["emergency_ticks"],
             standstill_holds=st["standstill_holds"],
             lateral_resets=st["lat_resets"],
+            behavior_replans=st.get("behavior_replans", {}),
+            behavior_log=([f"{t:.1f}s {x}->{y}: {why}" for t, x, y, why in tracker.fsm.log]
+                          if hasattr(locals().get("tracker"), "fsm") else []),
             max_plan_ms=round(float(np.max(st["plan_ms"])), 3) if st["plan_ms"] else None,
             final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2),
             fail_at=st["fail_at"] or None)

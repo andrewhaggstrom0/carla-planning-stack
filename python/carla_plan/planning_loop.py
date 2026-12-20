@@ -24,6 +24,9 @@ import numpy as np
 from ._core import (IdmParams, idm_rollout, CollisionParams, Corridor, CostWeights, FeasibilityLimits, FrenetPlanner,
                     FrenetState, LatticeParams, ReferencePath, cartesian_to_frenet_state, plan)
 from .routing import desired_speed
+import os as _os
+from .behavior import BehaviorFSM, LaneGap, LaneOption, Observation, State
+_BDEBUG = _os.environ.get("BEHAVIOR_DEBUG") == "1"
 
 T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_array()
 
@@ -142,6 +145,9 @@ class PlannerTracker:
                                     d_dd=p.d_dd if lat_ok else meas.d_dd)
                 source = "plan" if (lat_ok and lon_ok) else "mixed"
 
+        self.directive = (self._behavior(t, meas)
+                          if self.lane_map is not None and not _os.environ.get("BEHAVIOR_OFF") else None)
+        self._lane_ref_d = self.directive.d_target if self.directive is not None else 0.0
         planner, corridor, d_ref = self._lane_setup(meas)
 
         def run(st, s_stop):
@@ -160,6 +166,8 @@ class PlannerTracker:
         s_block = self._blocking_stop(meas.s)
         v_lead = self._lead_speed(meas.s, meas.s_d)
         stops = [self.s_stop] + ([min(self.s_stop, s_block)] if s_block < self.s_stop else [])
+        if self.directive is not None and self.directive.s_stop < self.s_stop:
+            stops = [self.directive.s_stop] + stops      # StopForObstacle: its stop line first
         starts = [(start, source)] + ([(meas, "measured")] if source != "measured" else [])
         res = None
         for st, src in starts:
@@ -190,6 +198,12 @@ class PlannerTracker:
                 why[k] = why.get(k, 0) + 1
             self.stats["fail_at"].append(dict(t=round(t, 2), s=round(meas.s, 1), v=round(meas.s_d, 2),
                                               d=round(meas.d, 2), d_d=round(meas.d_d, 2), why=why))
+            if _BDEBUG and len(self.stats["fail_at"]) <= 12:
+                dr = getattr(self, "directive", None)
+                cor = getattr(self, "corridor", None)
+                b = [tuple(round(x, 2) for x in cor.bounds(meas.s + ds)) for ds in (0.0, 10.0, 20.0)] if cor else None
+                print(f"[fail] {self.stats['fail_at'][-1]} state={dr.state.value if dr else '-'} "
+                      f"lanes={[round(x, 2) for x in dr.lanes] if dr else '-'} corridor@s,+10,+20={b}")
             return
         self.emergency = False
         if used_stop < self.s_stop:
@@ -227,6 +241,23 @@ class PlannerTracker:
                     lo[k] -= c.lane_encroach
                 if lm.right_same[i] == 0:
                     hi[k] += c.lane_encroach
+        self._dir_ends = False
+        if getattr(self, "directive", None) is not None:
+            # behavior layer: only the lanes it allows, but only over the stretch it reasons about:
+            # up to the first junction or the end of one of those lanes. lm's corridor beyond.
+            ks = [self._lane_k(dc, meas.s) for dc in self.directive.lanes]
+            for j, sv in enumerate(ss):
+                if lm.junction[lm.index(sv)]:
+                    break
+                cs = [cc for cc in (self._lane_centre(kk, sv) for kk in ks) if cc is not None]
+                if len(cs) < len(ks):
+                    self._dir_ends = True
+                    break
+                W = float(lm.width[lm.index(sv)])
+                nlo = max(lo[j], min(cs) - W / 2.0 + half_w - c.lane_encroach)
+                nhi = min(hi[j], max(cs) + W / 2.0 - half_w + c.lane_encroach)
+                if nlo < nhi:
+                    lo[j], hi[j] = nlo, nhi
         a = np.clip(1.0 - (ss - meas.s) / c.start_taper, 0.0, 1.0)   # 1 at the car -> 0
         lo = lo + a * np.minimum(0.0, (meas.d - 0.3) - lo)
         hi = hi + a * np.maximum(0.0, (meas.d + 0.3) - hi)
@@ -235,8 +266,132 @@ class PlannerTracker:
 
         s_ahead = min(meas.s + c.lane_lookahead, self.path.length)
         own = float(lm.d_center[lm.index(s_ahead)])
+        jct = any(lm.junction[lm.index(sv)] for sv in np.arange(meas.s, s_ahead + 1e-6, 2.0))
+        if getattr(self, "directive", None) is not None and not jct:   # near junctions: old targets
+            ks = [self._lane_k(dc, meas.s) for dc in self.directive.lanes]
+            cs = [cc for cc in (self._lane_centre(kk, s_ahead) for kk in ks) if cc is not None]
+            tgt = self._lane_centre(self._lane_k(self.directive.d_target, meas.s), s_ahead)
+            if tgt is not None and cs:
+                if self._dir_ends:          # our lane ends within reach: let the planner merge back
+                    cs = cs + [own]
+                    tgt_ref = own
+                else:
+                    tgt_ref = tgt
+                targets = sorted(set(round(d, 2) for d in cs + [tgt - c.nudge, tgt + c.nudge]))
+                return FrenetPlanner(self._lattice_copy(targets, self.lattice.durations)), corridor, tgt_ref + c.d_ref
         targets = sorted(set(round(d, 2) for d in lm.lane_centres(s_ahead) + [own - c.nudge, own + c.nudge]))
         return FrenetPlanner(self._lattice_copy(targets, self.lattice.durations)), corridor, own + c.d_ref
+
+    # ---- behavior layer (7.4) ----------------------------------------------------------------
+    def _lane_centre(self, k, s):
+        """Centre d of lane k at route s: 0 = the route's lane, -1 / +1 its left / right
+        neighbour (None where that neighbour does not exist)."""
+        lm = self.lane_map
+        i = lm.index(s)
+        if k == 0:
+            return float(lm.d_center[i])
+        if lm.junction[i]:        # junction lanes overlap (one per turn): no neighbours in there
+            return None
+        d, w = (lm.left_d[i], lm.left_w[i]) if k < 0 else (lm.right_d[i], lm.right_w[i])
+        if not (np.isfinite(d) and w > 0) or abs(d - lm.d_center[i]) < 0.6 * lm.width[i]:
+            return None
+        return float(d)
+
+    def _lane_k(self, d, s):
+        """Index of the existing lane whose centre is nearest to offset d at route s."""
+        best, bk = float("inf"), 0
+        for k in (-1, 0, 1):
+            cc = self._lane_centre(k, s)
+            if cc is not None and abs(cc - d) < best:
+                best, bk = abs(cc - d), k
+        return bk
+
+    def _behavior(self, t, meas):
+        """Build the FSM's Observation (lanes, per-lane gaps, lead, blocker) and step it."""
+        if not hasattr(self, "fsm"):
+            self.fsm = BehaviorFSM()
+        INF = float("inf")
+        c, cp, lm = self.cfg, self.collision, self.lane_map
+        i = lm.index(meas.s)
+        k_car = self._lane_k(meas.d, meas.s)
+        if k_car != 0 and abs(meas.d - self._lane_centre(k_car, meas.s)) > 0.4 * float(lm.width[i]):
+            k_car = 0    # centres shift at junction exits: count a neighbour only when clearly in it
+        centre = {k: self._lane_centre(k, meas.s) for k in (-1, 0, 1)}
+        ego_c, half_len = meas.s + cp.rear_to_center, cp.ego_length / 2.0
+        gaps = {k: LaneGap() for k in (-1, 0, 1)}
+        lead_gap = lead_v = blocker_gap = blocker_stop = INF
+        for pr in self.predictions:
+            q0, q1 = pr.poses[0], pr.poses[1]
+            f = self.path.to_frenet(q0.x, q0.y, meas.s - 40.0, meas.s + 80.0)
+            if abs(f.s - ego_c) > 80.0:
+                continue
+            ko = self._lane_k(f.d, f.s)
+            co = self._lane_centre(ko, f.s)
+            W = float(lm.width[lm.index(f.s)])
+            if co is None or abs(f.d - co) > W / 2.0 + 0.5:      # not in any lane we track
+                continue
+            v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
+            g = gaps[ko]
+            if f.s >= ego_c:
+                gap = max(0.0, (f.s - pr.length / 2.0) - (ego_c + half_len))
+                if gap < g.front_gap:
+                    g.front_gap, g.front_v = gap, v
+            else:
+                gap = max(0.0, (ego_c - half_len) - (f.s + pr.length / 2.0))
+                if gap < g.rear_gap:
+                    g.rear_gap, g.rear_v = gap, v
+            if ko != k_car or f.s < ego_c:
+                continue
+            gap = max(0.0, (f.s - pr.length / 2.0) - (ego_c + half_len))
+            if v > c.min_lead_speed:
+                if gap < lead_gap:
+                    lead_gap, lead_v = gap, v
+            else:
+                # stopped: it blocks only if neither side leaves room to nudge past in our lane
+                free = max((f.d - pr.width / 2.0) - (co - W / 2.0),
+                           (co + W / 2.0) - (f.d + pr.width / 2.0)) + c.lane_encroach
+                if free < cp.ego_width + 2.0 * cp.safety_margin and gap < blocker_gap:
+                    blocker_gap = gap
+                    blocker_stop = f.s - pr.length / 2.0 - (cp.rear_to_center + half_len) - c.block_gap
+        junction_ahead = any(lm.junction[lm.index(sv)] for sv in np.arange(meas.s, meas.s + 20.0, 2.0))
+
+        def option(k):
+            changing = self.fsm.state in (State.CHANGE_LEFT, State.CHANGE_RIGHT)
+            if k not in (-1, 0, 1) or centre[k] is None or (junction_ahead and not changing):
+                return None
+            if k_car == 0:
+                same, chg = ((lm.left_same[i], lm.left_change[i]) if k < 0
+                             else (lm.right_same[i], lm.right_change[i]))
+                if not (same and chg):
+                    return None
+            elif k != 0:          # beside a neighbour lane we only know the route's lane
+                return None
+            return LaneOption(centre[k], gaps[k])
+
+        own_lane_end = INF
+        if k_car != 0:
+            for sv in np.arange(meas.s, min(meas.s + 60.0, self.path.length), 2.0):
+                if self._lane_centre(k_car, sv) is None:
+                    own_lane_end = sv - meas.s
+                    break
+        v_des = desired_speed(self.prof, meas.s, meas.s_d, min(self.lattice.durations))
+        o = Observation(t=t, s=meas.s, d=meas.d, v=meas.s_d, v_des=v_des,
+                        own=LaneOption(centre[k_car], gaps[k_car]),
+                        left=option(k_car - 1), right=option(k_car + 1), route_d=centre[0],
+                        lead_gap=lead_gap, lead_v=lead_v, blocker_gap=blocker_gap,
+                        blocker_stop_s=blocker_stop, own_lane_end=own_lane_end,
+                        planner_emergency=bool(getattr(self, "emergency", False)))
+        n_log = len(self.fsm.log)
+        d = self.fsm.step(o)
+        if _BDEBUG and len(self.fsm.log) > n_log:
+            fmt = lambda op: "-" if op is None else (f"{op.d_center:+.2f} f{op.gap.front_gap:.0f}/r{op.gap.rear_gap:.0f}")
+            print(f"[fsm] t={t:.1f} s={meas.s:.1f} d={meas.d:+.2f} k_car={k_car} "
+                  f"centres={ {k: (None if v is None else round(v, 2)) for k, v in centre.items()} } "
+                  f"L={fmt(o.left)} R={fmt(o.right)} lead={lead_gap:.0f}@{lead_v:.1f} "
+                  f"block={blocker_gap:.0f} jct_ahead={junction_ahead} lane_end={own_lane_end:.0f} -> {self.fsm.log[-1]}")
+        ticks = self.stats.setdefault("behavior_replans", {})
+        ticks[d.state.value] = ticks.get(d.state.value, 0) + 1
+        return d
 
     def _lattice_copy(self, d_targets, durations):
         params = LatticeParams()
@@ -273,10 +428,11 @@ class PlannerTracker:
         p = IdmParams()
         p.v0, p.T, p.s0, p.a, p.b = c.idm_v0, c.idm_T, c.idm_s0, c.idm_a, c.idm_b
         front = s_now + cp.rear_to_center + cp.ego_length / 2.0
+        d_lane = getattr(self, "_lane_ref_d", 0.0)   # behavior's target lane (route lane without one)
         for pr in self.predictions:
             q0, q1 = pr.poses[0], pr.poses[1]
             f = self.path.to_frenet(q0.x, q0.y, s_now - 10.0, s_now + 80.0)
-            if f.s <= s_now or f.s - s_now > reach or abs(f.d) > pr.width / 2.0 + half_lane:
+            if f.s <= s_now or f.s - s_now > reach or abs(f.d - d_lane) > pr.width / 2.0 + half_lane:
                 continue
             v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
             if v <= c.min_lead_speed:      # stopped cars: pass them or stop behind (_blocking_stop)

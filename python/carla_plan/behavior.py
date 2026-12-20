@@ -1,0 +1,216 @@
+"""Behavior layer (Step 7.4): an explicit state machine above the lattice planner.
+
+Each tick it reads an Observation (own lane, usable adjacent lanes with their nearest front/rear
+vehicles, the in-lane lead and blocker, the planner's emergency flag) and returns a Directive:
+which lane centre to aim for, which lanes the planner's corridor may use, and where to stop.
+Every transition is logged with a reason, for metrics and the write-up. Gap keeping itself stays
+with IDM in the planning loop; junctions come in 7.5. Lateral d is CARLA-style: negative = left.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import List, Optional, Tuple
+
+INF = math.inf
+
+
+class State(str, Enum):
+    LANE_FOLLOW = "LaneFollow"
+    FOLLOW = "Follow"
+    CHANGE_LEFT = "ChangeLeft"
+    CHANGE_RIGHT = "ChangeRight"
+    STOP_FOR_OBSTACLE = "StopForObstacle"
+    EMERGENCY_STOP = "EmergencyStop"
+
+
+@dataclass
+class LaneGap:
+    """Nearest vehicles in one lane, relative to the ego (bumper gaps along the route)."""
+    front_gap: float = INF
+    front_v: float = INF
+    rear_gap: float = INF
+    rear_v: float = 0.0
+
+
+@dataclass
+class LaneOption:
+    d_center: float
+    gap: LaneGap = field(default_factory=LaneGap)
+
+
+@dataclass
+class Observation:
+    t: float
+    s: float
+    d: float
+    v: float
+    v_des: float
+    own: LaneOption
+    left: Optional[LaneOption] = None     # same direction, change allowed, not a junction; else None
+    right: Optional[LaneOption] = None
+    route_d: float = 0.0                  # centre of the lane the route wants us in
+    lead_gap: float = INF                 # moving lead in our lane (bumper gap)
+    lead_v: float = INF
+    blocker_gap: float = INF              # stopped obstacle in our lane
+    blocker_stop_s: float = INF           # route s to stop at behind it
+    own_lane_end: float = INF             # m until our current lane ends (INF on the route lane)
+    planner_emergency: bool = False
+
+
+@dataclass
+class BehaviorParams:
+    follow_range: float = 40.0       # m   lead closer than this -> Follow
+    overtake_dv: float = 2.0         # m/s lead this much below v_des counts as slow
+    overtake_patience: float = 3.0   # s   slow for this long before we try to pass
+    blocker_range: float = 40.0      # m   stopped obstacle closer than this -> pass or stop
+    min_front_gap: float = 8.0       # m   } gap check: front >= min + headway*v + ttc*closing
+    front_headway: float = 1.0       # s   }
+    min_rear_gap: float = 6.0        # m   } rear >= min + headway*v_rear + ttc*(v_rear - v)
+    rear_headway: float = 1.0        # s   }
+    ttc_min: float = 3.0             # s
+    abort_scale: float = 0.5         # mid-change abort only if gaps fall below this x the need
+    done_tol: float = 0.3            # m   change complete within this of the target centre
+    change_timeout: float = 10.0     # s
+    min_lane_time: float = 2.0       # s   settle this long in a lane before the next change
+    emergency_clear: float = 0.5     # s   planner quiet this long -> leave EmergencyStop
+    same_lane_tol: float = 1.0       # m   lane centres closer than this are the same lane
+    stop_commit: float = 15.0        # m   } commit to stopping for a blocker only within
+    b_comfort: float = 2.0           # m/s^2 } v^2/(2 b) + stop_commit; farther out keep driving
+    lane_end_urgent: float = 40.0    # m   our lane ends within this -> return without settling
+
+
+@dataclass
+class Directive:
+    state: State
+    d_target: float                  # lane centre to aim for
+    lanes: List[float]               # lane centres the planner's corridor may use
+    s_stop: float = INF
+    reason: str = ""
+
+
+def gap_ok(g: LaneGap, v: float, p: BehaviorParams, scale: float = 1.0) -> Tuple[bool, str]:
+    """Is there room to move into a lane with these neighbours? Returns (ok, explanation)."""
+    front_need = scale * (p.min_front_gap + p.front_headway * v + p.ttc_min * max(0.0, v - g.front_v))
+    rear_need = scale * (p.min_rear_gap + p.rear_headway * g.rear_v + p.ttc_min * max(0.0, g.rear_v - v))
+    if g.front_gap < front_need:
+        return False, f"front gap {g.front_gap:.1f} < {front_need:.1f} m"
+    if g.rear_gap < rear_need:
+        return False, f"rear gap {g.rear_gap:.1f} < {rear_need:.1f} m"
+    return True, "gaps ok"
+
+
+class BehaviorFSM:
+    def __init__(self, params: Optional[BehaviorParams] = None):
+        self.p = params or BehaviorParams()
+        self.state = State.LANE_FOLLOW
+        self.log: List[Tuple[float, str, str, str]] = []   # (t, from, to, reason)
+        self._origin_d = self._target_d = 0.0
+        self._change_t0 = -INF
+        self._lane_t0 = 0.0          # when we settled in the current lane
+        self._slow_since: Optional[float] = None
+        self._quiet_since: Optional[float] = None
+
+    # -- helpers --------------------------------------------------------------------------------
+    def _go(self, t: float, new: State, reason: str) -> None:
+        if new != self.state:
+            self.log.append((round(t, 2), self.state.value, new.value, reason))
+            self.state = new
+
+    def _keep_lane(self, o: Observation, s_stop: float = INF, reason: str = "") -> Directive:
+        return Directive(self.state, o.own.d_center, [o.own.d_center], s_stop, reason)
+
+    def _start_change(self, o: Observation, side: State, target_d: float, reason: str) -> Directive:
+        self._origin_d, self._target_d, self._change_t0 = o.own.d_center, target_d, o.t
+        self._go(o.t, side, reason)
+        return Directive(self.state, target_d, [self._origin_d, target_d], INF, reason)
+
+    def _settle(self, t: float) -> None:
+        self._lane_t0, self._slow_since = t, None
+
+    # -- main -----------------------------------------------------------------------------------
+    def step(self, o: Observation) -> Directive:
+        p = self.p
+
+        # 1. emergency: the planner found no safe plan
+        if o.planner_emergency:
+            self._quiet_since = None
+            self._go(o.t, State.EMERGENCY_STOP, "planner found no safe plan")
+            return self._keep_lane(o, o.blocker_stop_s, "emergency")
+        if self.state == State.EMERGENCY_STOP:
+            if self._quiet_since is None:
+                self._quiet_since = o.t
+            if o.t - self._quiet_since < p.emergency_clear:
+                return self._keep_lane(o, o.blocker_stop_s, "emergency (clearing)")
+            self._go(o.t, State.LANE_FOLLOW, "planner recovered")
+            self._settle(o.t)
+
+        # 2. lane change in progress
+        if self.state in (State.CHANGE_LEFT, State.CHANGE_RIGHT):
+            return self._continue_change(o)
+
+        # 3. a reason to pass?
+        slow = o.lead_gap < p.follow_range and o.lead_v < o.v_des - p.overtake_dv
+        if slow:
+            if self._slow_since is None:
+                self._slow_since = o.t
+        else:
+            self._slow_since = None
+        blocked = o.blocker_gap < p.blocker_range
+        impatient = slow and o.t - self._slow_since >= p.overtake_patience - 1e-9
+        settled = o.t - self._lane_t0 >= p.min_lane_time - 1e-9
+        if (blocked or impatient) and settled:
+            why = "pass stopped obstacle" if blocked else f"pass slow lead ({o.lead_v:.1f} m/s)"
+            for side, opt in ((State.CHANGE_LEFT, o.left), (State.CHANGE_RIGHT, o.right)):
+                if opt is not None and gap_ok(opt.gap, o.v, p)[0]:
+                    return self._start_change(o, side, opt.d_center, why)
+        if blocked and o.blocker_gap < o.v ** 2 / (2.0 * p.b_comfort) + p.stop_commit:
+            self._go(o.t, State.STOP_FOR_OBSTACLE, "blocked, no safe lane change")
+            return self._keep_lane(o, o.blocker_stop_s, "stop behind obstacle")
+
+        # 4. back to the route's lane when we are off it
+        urgent = o.own_lane_end < p.lane_end_urgent
+        if (settled or urgent) and abs(o.own.d_center - o.route_d) > p.same_lane_tol:
+            side, opt = ((State.CHANGE_LEFT, o.left) if o.route_d < o.own.d_center
+                         else (State.CHANGE_RIGHT, o.right))
+            if opt is not None and abs(opt.d_center - o.route_d) < p.same_lane_tol \
+                    and gap_ok(opt.gap, o.v, p)[0]:
+                return self._start_change(o, side, opt.d_center,
+                                          "lane ends, return to route lane" if urgent and not settled
+                                          else "return to route lane")
+
+        # 5. follow / lane follow (IDM does the gap keeping)
+        if o.lead_gap < p.follow_range:
+            self._go(o.t, State.FOLLOW, f"lead at {o.lead_gap:.0f} m")
+        else:
+            self._go(o.t, State.LANE_FOLLOW,
+                     "obstacle ahead, waiting for a lane change" if blocked else "lane clear")
+        return self._keep_lane(o)
+
+    def _continue_change(self, o: Observation) -> Directive:
+        p = self.p
+        span = [self._origin_d, self._target_d]
+        if abs(o.d - self._target_d) < p.done_tol:
+            self._go(o.t, State.LANE_FOLLOW, "lane change complete")
+            self._settle(o.t)
+            return Directive(self.state, self._target_d, [self._target_d], INF, "change complete")
+        crossed = abs(o.d - self._origin_d) > abs(self._target_d - self._origin_d) / 2.0
+        if not crossed:
+            match = [op for op in (o.own, o.left, o.right)
+                     if op is not None and abs(op.d_center - self._target_d) < p.same_lane_tol]
+            if not match:
+                ok, why = False, "target lane no longer available"
+            elif match[0] is o.own:       # already counted as in the target lane: just finish
+                ok, why = True, ""
+            else:
+                ok, why = gap_ok(match[0].gap, o.v, p, p.abort_scale)
+            if not ok or o.t - self._change_t0 > p.change_timeout:
+                self._go(o.t, State.LANE_FOLLOW, f"abort: {why if not ok else 'timeout'}")
+                self._settle(o.t)
+                return Directive(self.state, self._origin_d, [self._origin_d], INF, "abort")
+        elif o.t - self._change_t0 > p.change_timeout:   # past halfway: finish into the target lane
+            self._go(o.t, State.LANE_FOLLOW, "timeout past halfway, settling in target lane")
+            self._settle(o.t)
+            return Directive(self.state, self._target_d, [self._target_d], INF, "timeout")
+        return Directive(self.state, self._target_d, span, INF, "changing")
