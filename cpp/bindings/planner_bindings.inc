@@ -10,6 +10,13 @@
   using carla_plan::Reject;
   using carla_plan::Trajectory;
   using carla_plan::TrajectoryPoint;
+  // ---------------- prediction + collision checking (Step 6) ----------------
+  using carla_plan::CollisionParams;
+  using carla_plan::MotionModel;
+  using carla_plan::ObstacleState;
+  using carla_plan::PredictedPose;
+  using carla_plan::Prediction;
+  using carla_plan::PredictionParams;
   const double nan = std::numeric_limits<double>::quiet_NaN();
 
   py::class_<FrenetState>(m, "FrenetState")
@@ -105,7 +112,8 @@
       .def_readwrite("k_offset", &CostWeights::k_offset)
       .def_readwrite("k_speed", &CostWeights::k_speed)
       .def_readwrite("k_lat", &CostWeights::k_lat)
-      .def_readwrite("k_lon", &CostWeights::k_lon);
+      .def_readwrite("k_lon", &CostWeights::k_lon)
+      .def_readwrite("k_proximity", &CostWeights::k_proximity);
 
   py::enum_<Reject>(m, "Reject")
       .value("NONE", Reject::None)
@@ -115,7 +123,8 @@
       .value("LATERAL_ACCEL", Reject::LateralAccel)
       .value("LATERAL_BOUND", Reject::LateralBound)
       .value("REVERSE", Reject::Reverse)
-      .value("PAST_STOP", Reject::PastStop);
+      .value("PAST_STOP", Reject::PastStop)
+      .value("COLLISION", Reject::Collision);
 
   py::class_<Evaluation>(m, "Evaluation")
       .def_readonly("feasible", &Evaluation::feasible)
@@ -123,7 +132,65 @@
       .def_readonly("bad_index", &Evaluation::bad_index)
       .def_readonly("cost", &Evaluation::cost)
       .def_readonly("c_lat", &Evaluation::c_lat)
-      .def_readonly("c_lon", &Evaluation::c_lon);
+      .def_readonly("c_lon", &Evaluation::c_lon)
+      .def_readonly("c_prox", &Evaluation::c_prox)
+      .def_readonly("min_clearance", &Evaluation::min_clearance)
+      .def_readonly("obstacle_id", &Evaluation::obstacle_id);
+
+  py::class_<ObstacleState>(m, "ObstacleState")
+      .def(py::init([](int id, double x, double y, double yaw, double v, double yaw_rate,
+                       double length, double width) {
+             ObstacleState o;
+             o.id = id; o.x = x; o.y = y; o.yaw = yaw; o.v = v; o.yaw_rate = yaw_rate;
+             o.length = length; o.width = width;
+             return o;
+           }),
+           py::arg("id") = -1, py::arg("x") = 0.0, py::arg("y") = 0.0, py::arg("yaw") = 0.0,
+           py::arg("v") = 0.0, py::arg("yaw_rate") = 0.0, py::arg("length") = 4.5,
+           py::arg("width") = 2.0)
+      .def_readwrite("id", &ObstacleState::id)
+      .def_readwrite("x", &ObstacleState::x)
+      .def_readwrite("y", &ObstacleState::y)
+      .def_readwrite("yaw", &ObstacleState::yaw)
+      .def_readwrite("v", &ObstacleState::v)
+      .def_readwrite("yaw_rate", &ObstacleState::yaw_rate)
+      .def_readwrite("length", &ObstacleState::length)
+      .def_readwrite("width", &ObstacleState::width);
+
+  py::class_<PredictedPose>(m, "PredictedPose")
+      .def_readonly("t", &PredictedPose::t)
+      .def_readonly("x", &PredictedPose::x)
+      .def_readonly("y", &PredictedPose::y)
+      .def_readonly("yaw", &PredictedPose::yaw);
+
+  py::class_<Prediction>(m, "Prediction")
+      .def_readonly("id", &Prediction::id)
+      .def_readonly("length", &Prediction::length)
+      .def_readonly("width", &Prediction::width)
+      .def_readonly("poses", &Prediction::poses);
+
+  py::enum_<MotionModel>(m, "MotionModel")
+      .value("CONSTANT_VELOCITY", MotionModel::ConstantVelocity)
+      .value("CTRV", MotionModel::CTRV);
+
+  py::class_<PredictionParams>(m, "PredictionParams")
+      .def(py::init<>())
+      .def_readwrite("model", &PredictionParams::model)
+      .def_readwrite("horizon", &PredictionParams::horizon)
+      .def_readwrite("dt", &PredictionParams::dt)
+      .def_readwrite("max_yaw_rate", &PredictionParams::max_yaw_rate);
+
+  m.def("predict", &carla_plan::predict, py::arg("obstacle"), py::arg("params"));
+  m.def("predict_all", &carla_plan::predict_all, py::arg("obstacles"), py::arg("params"));
+
+  py::class_<CollisionParams>(m, "CollisionParams")
+      .def(py::init<>())
+      .def_readwrite("ego_length", &CollisionParams::ego_length)
+      .def_readwrite("ego_width", &CollisionParams::ego_width)
+      .def_readwrite("rear_to_center", &CollisionParams::rear_to_center)
+      .def_readwrite("n_circles", &CollisionParams::n_circles)
+      .def_readwrite("safety_margin", &CollisionParams::safety_margin)
+      .def_readwrite("soft_distance", &CollisionParams::soft_distance);
 
   py::class_<PlanResult>(m, "PlanResult")
       .def_readonly("candidates", &PlanResult::candidates)  // copies all candidates: plots only
@@ -137,4 +204,5 @@
 
   m.def("plan", &carla_plan::plan, py::arg("planner"), py::arg("path"), py::arg("start"),
         py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"),
-        py::arg("s_stop") = nan);
+        py::arg("s_stop") = nan, py::arg("predictions") = std::vector<Prediction>{},
+        py::arg("collision") = CollisionParams{});

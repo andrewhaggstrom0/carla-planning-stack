@@ -6,7 +6,8 @@
 namespace carla_plan {
 
 Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
-                    const FeasibilityLimits& lim, const CostWeights& w, double s_stop) {
+                    const FeasibilityLimits& lim, const CostWeights& w, double s_stop,
+                    const std::vector<Prediction>& predictions, const CollisionParams& cp) {
   Evaluation ev;
   const auto& pts = tr.points;
   const bool stop = std::isfinite(s_stop);
@@ -45,24 +46,35 @@ Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
       return ev;
     }
   }
+  // obstacles last: the most expensive check, only for kinematically valid candidates
+  const CollisionResult col = check_collisions(tr, predictions, cp);
+  ev.min_clearance = col.min_clearance;
+  if (col.collides) {
+    ev.reason = Reject::Collision;
+    ev.bad_index = col.index;
+    ev.obstacle_id = col.obstacle_id;
+    return ev;
+  }
   ev.feasible = true;
+  ev.c_prox = col.cost;
   const double dd = tr.d_target - d_ref;
   const double dv = tr.stopping ? 0.0 : tr.v_target - v_desired;
   ev.c_lat = w.k_jerk * tr.lat.squared_jerk_integral() + w.k_time * tr.T_lat + w.k_offset * dd * dd;
   ev.c_lon = w.k_jerk * tr.lon.squared_jerk_integral() + w.k_time * tr.T + w.k_speed * dv * dv;
-  ev.cost = w.k_lat * ev.c_lat + w.k_lon * ev.c_lon;
+  ev.cost = w.k_lat * ev.c_lat + w.k_lon * ev.c_lon + w.k_proximity * ev.c_prox;
   return ev;
 }
 
 PlanResult plan(const FrenetPlanner& planner, const ReferencePath& path, const FrenetState& start,
                 double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w,
-                double s_stop) {
+                double s_stop, const std::vector<Prediction>& predictions,
+                const CollisionParams& cp) {
   PlanResult res;
   res.candidates = planner.generate(path, start, v_desired, s_stop);
   res.evals.reserve(res.candidates.size());
   double best_cost = std::numeric_limits<double>::infinity();
   for (std::size_t i = 0; i < res.candidates.size(); ++i) {
-    res.evals.push_back(evaluate(res.candidates[i], v_desired, d_ref, lim, w, s_stop));
+    res.evals.push_back(evaluate(res.candidates[i], v_desired, d_ref, lim, w, s_stop, predictions, cp));
     const auto& ev = res.evals.back();
     if (!ev.feasible) continue;
     ++res.n_feasible;

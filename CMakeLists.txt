@@ -38,6 +38,7 @@ add_library(carla_plan_core STATIC
   cpp/src/frenet_planner.cpp
   cpp/src/trajectory_selection.cpp
     cpp/src/prediction.cpp
+    cpp/src/collision.cpp
 )
 target_include_directories(carla_plan_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/cpp/include)
 target_link_libraries(carla_plan_core PUBLIC Eigen3::Eigen osqpstatic)
@@ -62,6 +63,7 @@ set(CARLA_PLAN_TESTS
   test_frenet_planner
   test_trajectory_selection
     test_prediction
+    test_collision
 )
 foreach(t IN LISTS CARLA_PLAN_TESTS)
   add_executable(${t} cpp/tests/${t}.cpp)
