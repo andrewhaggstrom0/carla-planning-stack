@@ -59,3 +59,5 @@ scenario:
   obstacle: none        # none | parked
   obstacle_s: 180.0     # m along the route (s 160-260 is the long straight)
   obstacle_d: 1.9       # m, + = right (toward the curb); 1.9 leaves ~0.85 m of the car in our lane
+  lead_s: 40.0          # m along the route where the lead car starts (scenario.obstacle=lead)
+  lead_speed_kmh: 15.0  # its Traffic Manager target speed (we cruise at 30)

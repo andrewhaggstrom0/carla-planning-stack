@@ -54,6 +54,8 @@ class TrackerConfig:
     min_local_length: float = 10.0 # m: local path reaches at least this far ahead (even when stopping)
     stop_margin: float = 1.0       # m: stop this far before the end of the route
     block_gap: float = 2.0         # m left between our front bumper and an obstacle we stop for
+    min_lead_speed: float = 1.0    # m/s: in-path obstacles faster than this cap our desired speed
+    standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
 
 
 class PlannerTracker:
@@ -78,8 +80,9 @@ class PlannerTracker:
         self.holding = False      # reached the goal stop line: stop replanning, hold the brake
         self.plan_s_stop = self.s_stop  # stop line the current plan was made for (goal or obstacle)
         self.emergency = False    # no feasible plan at all this cycle: brake to a stop
+        self.standstill = False   # (nearly) stopped and no plan can move us: hold, not an emergency
         self.stats = dict(replans=0, from_plan=0, from_measured=0, failed=0, plan_ms=[],
-                          obstacle_stops=0, emergency_ticks=0,
+                          obstacle_stops=0, emergency_ticks=0, standstill_holds=0,
                           fail_at=[],
                           plan_clearance=[])  # chosen plan's min clearance to obstacles, per replan
 
@@ -104,6 +107,7 @@ class PlannerTracker:
             # look ahead as far as the SHORTEST maneuver covers: far enough to slow for a corner
             # in time, without crawling toward one that is still a full horizon away
             v_des = desired_speed(self.prof, st.s, st.s_d, min(self.lattice.durations))
+            v_des = min(v_des, v_lead)   # never aim faster than a car we are stuck behind
             t0 = time.perf_counter()
             r = plan(self.planner, self.path, st, v_des, c.d_ref, self.limits, self.weights,
                      s_stop, self.predictions, self.collision)
@@ -113,6 +117,7 @@ class PlannerTracker:
         # 1) normal plan (goal stop line). 2) if nothing is feasible and something blocks our
         # path, a stop line just behind it. Each from the previous plan first, then from reality.
         s_block = self._blocking_stop(meas.s)
+        v_lead = self._lead_speed(meas.s, meas.s_d)
         stops = [self.s_stop] + ([min(self.s_stop, s_block)] if s_block < self.s_stop else [])
         starts = [(start, source)] + ([(meas, "measured")] if source == "plan" else [])
         res = None
@@ -125,6 +130,14 @@ class PlannerTracker:
             if res.best >= 0:
                 break
         self.stats["replans"] += 1
+        if res.best < 0 and meas.s_d < c.standstill_speed:
+            # stopped (or creeping) at a stop line behind an obstacle: every candidate either moves
+            # toward it or would have to back up. Holding still is the plan, not a failure.
+            self.standstill = True
+            self.emergency = False
+            self.stats["standstill_holds"] += 1
+            return
+        self.standstill = False
         if res.best < 0:
             self.stats["failed"] += 1
             # with obstacles around, an unplannable moment means brake; on an empty road the
@@ -164,6 +177,23 @@ class PlannerTracker:
                 continue
             s_stop = f.s - pr.length / 2.0 - (cp.rear_to_center + cp.ego_length / 2.0) - self.cfg.block_gap
             best = min(best, s_stop)
+        return best
+
+    def _lead_speed(self, s_now: float, v_now: float) -> float:
+        """Speed of the slowest MOVING obstacle in our path within reach (inf if none). The planner's
+        desired speed is capped at it, so velocity-keeping candidates can settle in behind a slower
+        car instead of all colliding with it. (Gap keeping proper is the Step 7 IDM's job.)"""
+        cp, best = self.collision, float("inf")
+        half_lane = cp.ego_width / 2.0 + cp.safety_margin
+        reach = max(30.0, v_now * self.lattice.horizon + 10.0)
+        for pr in self.predictions:
+            q0, q1 = pr.poses[0], pr.poses[1]
+            f = self.path.to_frenet(q0.x, q0.y, s_now - 10.0, s_now + 80.0)
+            if f.s <= s_now or f.s - s_now > reach or abs(f.d) > pr.width / 2.0 + half_lane:
+                continue
+            v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
+            if v > self.cfg.min_lead_speed:  # stopped cars: pass them or stop behind (_blocking_stop)
+                best = min(best, v)
         return best
 
     def _local_path(self, arr):
@@ -210,7 +240,7 @@ class PlannerTracker:
                                    self.s_route - 5.0, self.s_route + 20.0)
 
         # longitudinal: slowest planned speed over the next speed_preview_s of the plan
-        if self.holding:
+        if self.holding or self.standstill:
             v_ref, a_ref = 0.0, 0.0
         elif self.emergency:
             v_ref, a_ref = 0.0, self.limits.a_min   # full planned braking

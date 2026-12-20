@@ -93,6 +93,28 @@ def spawn_parked_car(sim, path, s, d):
     return car
 
 
+def spawn_lead_car(sim, path, s, speed_kmh):
+    """A car on the route at s, driven by CARLA's Traffic Manager along OUR route at speed_kmh."""
+    p = path.position(s)
+    wp = sim.map.get_waypoint(carla.Location(x=float(p[0]), y=float(p[1]), z=0.0), project_to_road=True)
+    tf = carla.Transform(carla.Location(x=float(p[0]), y=float(p[1]), z=wp.transform.location.z + 0.3),
+                         carla.Rotation(yaw=math.degrees(path.heading(s))))
+    car = sim.world.try_spawn_actor(sim.world.get_blueprint_library().find("vehicle.tesla.model3"), tf)
+    if car is None:
+        raise SystemExit(f"could not spawn the lead car at s={s} (spot occupied?)")
+    tm = sim.client.get_trafficmanager()
+    tm.set_synchronous_mode(True)
+    car.set_autopilot(True, tm.get_port())
+    tm.set_desired_speed(car, float(speed_kmh))
+    tm.auto_lane_change(car, False)
+    tm.ignore_lights_percentage(car, 100.0)
+    tm.ignore_signs_percentage(car, 100.0)
+    route_pts = [path.position(x) for x in np.arange(s + 10.0, path.length, 10.0)]
+    tm.set_path(car, [carla.Location(x=float(q[0]), y=float(q[1]), z=wp.transform.location.z)
+                      for q in route_pts])
+    return car, tm
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
@@ -150,11 +172,17 @@ def main():
 
         # ---- other road users (Step 6) ----
         extras = []                      # actors we spawn here and must destroy before leaving
+        autopilots = []                  # (actor, traffic manager) to switch off before destroying
         if sc.obstacle == "parked":
             extras.append(spawn_parked_car(sim, path, sc.obstacle_s, sc.obstacle_d))
             print(f"parked car at s={sc.obstacle_s} d={sc.obstacle_d:+.1f}")
+        elif sc.obstacle == "lead":
+            lead, lead_tm = spawn_lead_car(sim, path, sc.lead_s, sc.lead_speed_kmh)
+            extras.append(lead)
+            autopilots.append((lead, lead_tm))
+            print(f"lead car at s={sc.lead_s} driving the route at {sc.lead_speed_kmh} km/h")
         elif sc.obstacle != "none":
-            raise SystemExit(f"scenario.obstacle must be none or parked, got {sc.obstacle!r}")
+            raise SystemExit(f"scenario.obstacle must be none, parked or lead, got {sc.obstacle!r}")
         bb = ego.bounding_box
         cp = CollisionParams()
         cp.ego_length, cp.ego_width = 2.0 * bb.extent.x, 2.0 * bb.extent.y
@@ -253,6 +281,10 @@ def main():
             if cfg.run.record:
                 sim.client.stop_recorder()
             col_sensor.stop()
+            for a, tm in autopilots:     # autopilot off and one tick BEFORE destroy (Step 1 lesson)
+                a.set_autopilot(False, tm.get_port())
+            if autopilots:
+                sim.tick()
             for a in reversed(extras):
                 a.destroy()
             sim.tick()
@@ -291,6 +323,7 @@ def main():
             replans_from_measured=st["from_measured"], replans_failed=st["failed"],
             mean_plan_ms=round(float(np.mean(st["plan_ms"])), 3) if st["plan_ms"] else None,
             obstacle_stop_replans=st["obstacle_stops"], emergency_ticks=st["emergency_ticks"],
+            standstill_holds=st["standstill_holds"],
             max_plan_ms=round(float(np.max(st["plan_ms"])), 3) if st["plan_ms"] else None,
             final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2),
             fail_at=st["fail_at"] or None)
