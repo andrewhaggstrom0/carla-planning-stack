@@ -21,7 +21,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._core import (CollisionParams, Corridor, CostWeights, FeasibilityLimits, FrenetPlanner,
+from ._core import (IdmParams, idm_rollout, CollisionParams, Corridor, CostWeights, FeasibilityLimits, FrenetPlanner,
                     FrenetState, LatticeParams, ReferencePath, cartesian_to_frenet_state, plan)
 from .routing import desired_speed
 
@@ -58,6 +58,12 @@ class TrackerConfig:
     stop_margin: float = 1.0       # m: stop this far before the end of the route
     block_gap: float = 2.0         # m left between our front bumper and an obstacle we stop for
     min_lead_speed: float = 1.0    # m/s: in-path obstacles faster than this cap our desired speed
+    idm_T: float = 1.5             # s    IDM time headway
+    idm_s0: float = 2.0            # m    IDM standstill gap (bumper to bumper)
+    idm_a: float = 1.5             # m/s^2 IDM max acceleration
+    idm_b: float = 2.0             # m/s^2 IDM comfortable deceleration
+    idm_v0: float = 20.0           # m/s  high on purpose: the speed profile owns free-road speed
+    idm_preview: float = 1.0       # s    IDM speed this far ahead caps the planner's desired speed
     standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
     # --- lanes (Step 7, used only when a LaneMap is given) ---
     lane_encroach: float = 0.5     # m we may cross a line into an ONCOMING lane (nudge past a car)
@@ -256,20 +262,37 @@ class PlannerTracker:
         return best
 
     def _lead_speed(self, s_now: float, v_now: float) -> float:
-        """Speed of the slowest MOVING obstacle in our path within reach (inf if none). The planner's
-        desired speed is capped at it, so velocity-keeping candidates can settle in behind a slower
-        car instead of all colliding with it. (Gap keeping proper is the Step 7 IDM's job.)"""
-        cp, best = self.collision, float("inf")
+        """IDM speed target behind MOVING obstacles in our path (inf if none, or if IDM would not
+        slow us). The ego's front bumper is rolled forward under IDM behind each lead's predicted
+        path (projected onto the route, rear bumper); the speed it reaches idm_preview s from now
+        caps the planner's desired speed, so the car settles at the IDM gap s0 + v*T instead of
+        merely matching the lead's speed. Stopped cars: overtake or _blocking_stop, as before."""
+        c, cp, best = self.cfg, self.collision, float("inf")
         half_lane = cp.ego_width / 2.0 + cp.safety_margin
         reach = max(30.0, v_now * self.lattice.horizon + 10.0)
+        p = IdmParams()
+        p.v0, p.T, p.s0, p.a, p.b = c.idm_v0, c.idm_T, c.idm_s0, c.idm_a, c.idm_b
+        front = s_now + cp.rear_to_center + cp.ego_length / 2.0
         for pr in self.predictions:
             q0, q1 = pr.poses[0], pr.poses[1]
             f = self.path.to_frenet(q0.x, q0.y, s_now - 10.0, s_now + 80.0)
             if f.s <= s_now or f.s - s_now > reach or abs(f.d) > pr.width / 2.0 + half_lane:
                 continue
             v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
-            if v > self.cfg.min_lead_speed:  # stopped cars: pass them or stop behind (_blocking_stop)
-                best = min(best, v)
+            if v <= c.min_lead_speed:      # stopped cars: pass them or stop behind (_blocking_stop)
+                continue
+            lead_s, hint = [], f.s
+            for q in pr.poses:
+                fq = self.path.to_frenet(q.x, q.y, hint - 5.0, hint + 40.0)
+                hint = fq.s
+                lead_s.append(fq.s - pr.length / 2.0)
+            ts = np.array([q.t - q0.t for q in pr.poses])
+            lead_v = np.maximum(np.gradient(np.array(lead_s), ts), 0.0).tolist()
+            dt = float(ts[1])
+            r_lead = idm_rollout(front, v_now, lead_s, lead_v, c.idm_preview, dt, p)
+            r_free = idm_rollout(front, v_now, [], [], c.idm_preview, dt, p)
+            if r_lead.v[-1] < r_free.v[-1] - 0.05:     # the lead actually constrains us
+                best = min(best, r_lead.v[-1])
         return best
 
     def _local_path(self, arr, prev_arr=None):
