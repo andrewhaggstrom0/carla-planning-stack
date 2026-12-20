@@ -10,7 +10,10 @@ planner's desired speed; the goal is handled by the planner's stopping maneuvers
 
 Step 6: obstacle predictions passed to step() are checked by the planner. If nothing can get past
 an obstacle in our path, the planner stops block_gap behind it; if nothing at all is feasible, the
-car brakes (emergency)."""
+car brakes (emergency), or simply holds if it is already (nearly) stopped.
+
+Step 7: with a LaneMap, every replan gets a lane corridor (our lane + same-direction lanes) and
+lateral targets at the lane centres, so passing a blocking car becomes a lane change."""
 from __future__ import annotations
 
 import time
@@ -18,8 +21,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._core import (CollisionParams, CostWeights, FeasibilityLimits, FrenetPlanner, FrenetState,
-                    LatticeParams, ReferencePath, cartesian_to_frenet_state, plan)
+from ._core import (CollisionParams, Corridor, CostWeights, FeasibilityLimits, FrenetPlanner,
+                    FrenetState, LatticeParams, ReferencePath, cartesian_to_frenet_state, plan)
 from .routing import desired_speed
 
 T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_array()
@@ -44,7 +47,7 @@ def state_on_trajectory(traj, t: float) -> FrenetState:
 @dataclass
 class TrackerConfig:
     replan_every: int = 2          # ticks; 2 x 50 ms = 10 Hz
-    max_d_drift: float = 0.5       # m    } farther than any of these from the plan ->
+    max_d_drift: float = 0.8       # m    } farther than any of these from the plan ->
     max_s_drift: float = 2.0       # m    } replan from the measured state instead
     max_v_drift: float = 1.5       # m/s  }
     speed_preview_s: float = 0.5   # s of look-ahead on the plan's speed (actuator lag)
@@ -56,19 +59,29 @@ class TrackerConfig:
     block_gap: float = 2.0         # m left between our front bumper and an obstacle we stop for
     min_lead_speed: float = 1.0    # m/s: in-path obstacles faster than this cap our desired speed
     standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
+    # --- lanes (Step 7, used only when a LaneMap is given) ---
+    lane_encroach: float = 0.5     # m we may cross a line into an ONCOMING lane (nudge past a car)
+    lane_lookahead: float = 20.0   # m ahead where lateral targets (lane centres) are read
+    nudge: float = 1.0             # m: extra lateral targets at our lane centre +- nudge
+    start_taper: float = 15.0      # m over which the corridor is widened to include where we are
 
 
 class PlannerTracker:
     def __init__(self, route_path, cruise_profile, mpc, pid, lattice=None, limits=None,
-                 weights=None, cfg=None, collision=None):
+                 weights=None, cfg=None, collision=None, lane_map=None):
         self.path, self.prof, self.mpc, self.pid = route_path, cruise_profile, mpc, pid
         self.lattice = lattice or LatticeParams()
         self.planner = FrenetPlanner(self.lattice)
         self.limits = limits or FeasibilityLimits()
         self.weights = weights or CostWeights()
         self.cfg = cfg or TrackerConfig()
-        self.collision = collision or CollisionParams()
+        if collision is None:
+            collision = CollisionParams()
+            collision.safety_margin = 0.5   # planned margin; tracking error eats ~0.1-0.2 m of it
+        self.collision = collision
         self.predictions = []     # obstacle predictions for the current tick (Step 6)
+        self.lane_map = lane_map  # LaneMap (Step 7): corridor + lane-centre targets; None = Step 6
+        self.corridor = None      # Corridor used by the latest replan (for plots / debugging)
         self.traj = None          # chosen Trajectory
         self.arr = None           # its N x 9 array
         self.t_plan = 0.0         # sim time the plan started
@@ -81,8 +94,8 @@ class PlannerTracker:
         self.plan_s_stop = self.s_stop  # stop line the current plan was made for (goal or obstacle)
         self.emergency = False    # no feasible plan at all this cycle: brake to a stop
         self.standstill = False   # (nearly) stopped and no plan can move us: hold, not an emergency
-        self.stats = dict(replans=0, from_plan=0, from_measured=0, failed=0, plan_ms=[],
-                          obstacle_stops=0, emergency_ticks=0, standstill_holds=0,
+        self.stats = dict(replans=0, from_plan=0, from_mixed=0, from_measured=0, failed=0, plan_ms=[],
+                          obstacle_stops=0, emergency_ticks=0, standstill_holds=0, lat_resets=0,
                           fail_at=[],
                           plan_clearance=[])  # chosen plan's min clearance to obstacles, per replan
 
@@ -98,10 +111,29 @@ class PlannerTracker:
                            d=meas.d, d_d=meas.d_d, d_dd=min(max(meas.d_dd, -2.0), 2.0))
         start, source = meas, "measured"
         if self.traj is not None:
+            # lateral and longitudinal continue from the plan INDEPENDENTLY: a speed lag must not
+            # reset an on-track lane change (that kinks the lateral profile mid-maneuver)
             p = state_on_trajectory(self.traj, t - self.t_plan)
-            if (abs(p.d - meas.d) < c.max_d_drift and abs(p.s - meas.s) < c.max_s_drift
-                    and abs(p.s_d - meas.s_d) < c.max_v_drift):
-                start, source = p, "plan"
+            # A lateral restart keeps the MEASURED offset but the PLANNED lateral rates. Taking the
+            # measured rates too closes a loop: a car that overshoots sideways restarts the plan
+            # with its own overshooting velocity, the new plan bends the same way, the controller
+            # follows it, and the overshoot grows (seen in CARLA: 25 deg heading, 2 m past the lane
+            # on the return from an overtake). The controller fixes heading errors; the plan stays
+            # the intended motion.
+            meas = FrenetState(s=meas.s, s_d=meas.s_d, s_dd=meas.s_dd,
+                               d=meas.d, d_d=p.d_d, d_dd=p.d_dd)
+            lat_ok = abs(p.d - meas.d) < c.max_d_drift
+            if not lat_ok:
+                self.stats["lat_resets"] += 1
+            lon_ok = abs(p.s - meas.s) < c.max_s_drift and abs(p.s_d - meas.s_d) < c.max_v_drift
+            if lat_ok or lon_ok:
+                start = FrenetState(s=p.s if lon_ok else meas.s, s_d=p.s_d if lon_ok else meas.s_d,
+                                    s_dd=p.s_dd if lon_ok else meas.s_dd,
+                                    d=p.d if lat_ok else meas.d, d_d=p.d_d if lat_ok else meas.d_d,
+                                    d_dd=p.d_dd if lat_ok else meas.d_dd)
+                source = "plan" if (lat_ok and lon_ok) else "mixed"
+
+        planner, corridor, d_ref = self._lane_setup(meas)
 
         def run(st, s_stop):
             # look ahead as far as the SHORTEST maneuver covers: far enough to slow for a corner
@@ -109,8 +141,8 @@ class PlannerTracker:
             v_des = desired_speed(self.prof, st.s, st.s_d, min(self.lattice.durations))
             v_des = min(v_des, v_lead)   # never aim faster than a car we are stuck behind
             t0 = time.perf_counter()
-            r = plan(self.planner, self.path, st, v_des, c.d_ref, self.limits, self.weights,
-                     s_stop, self.predictions, self.collision)
+            r = plan(planner, self.path, st, v_des, d_ref, self.limits, self.weights,
+                     s_stop, self.predictions, self.collision, corridor)
             self.stats["plan_ms"].append((time.perf_counter() - t0) * 1e3)
             return r
 
@@ -119,7 +151,7 @@ class PlannerTracker:
         s_block = self._blocking_stop(meas.s)
         v_lead = self._lead_speed(meas.s, meas.s_d)
         stops = [self.s_stop] + ([min(self.s_stop, s_block)] if s_block < self.s_stop else [])
-        starts = [(start, source)] + ([(meas, "measured")] if source == "plan" else [])
+        starts = [(start, source)] + ([(meas, "measured")] if source != "measured" else [])
         res = None
         for st, src in starts:
             for s_stop in stops:
@@ -160,10 +192,51 @@ class PlannerTracker:
             self.stats["plan_clearance"].append(res.evals[res.best].min_clearance)
         traj = res.best_trajectory()
         arr = traj.as_array()
-        local = self._local_path(arr)
+        local = self._local_path(arr, self.arr)
         self.traj, self.arr, self.t_plan = traj, arr, t
         if local is not None:
             self.local_path, self.s_local = local
+
+    def _lane_setup(self, meas):
+        """Planner, corridor and preferred offset for this replan. Without a LaneMap: the fixed
+        lattice and limits of Step 6. With one: the corridor is our lane plus same-direction lanes
+        (plus lane_encroach over a line into an oncoming lane), widened near the car so the
+        current position is always inside, and the lateral targets are the lane centres ahead
+        plus small nudges around our own lane centre."""
+        c, lm = self.cfg, self.lane_map
+        if lm is None:
+            return self.planner, Corridor(), c.d_ref
+        half_w = self.collision.ego_width / 2.0
+        reach = max(30.0, meas.s_d * self.lattice.horizon + 10.0)
+        ss = np.arange(max(0.0, meas.s - 2.0), min(self.path.length, meas.s + reach) + 1e-6, 1.0)
+        lo, hi = np.empty_like(ss), np.empty_like(ss)
+        for k, sv in enumerate(ss):
+            lo[k], hi[k] = lm.corridor(sv, half_w)
+            i = lm.index(sv)
+            if not lm.junction[i]:
+                if lm.left_same[i] == 0:      # oncoming lane on the left: may straddle the line
+                    lo[k] -= c.lane_encroach
+                if lm.right_same[i] == 0:
+                    hi[k] += c.lane_encroach
+        a = np.clip(1.0 - (ss - meas.s) / c.start_taper, 0.0, 1.0)   # 1 at the car -> 0
+        lo = lo + a * np.minimum(0.0, (meas.d - 0.3) - lo)
+        hi = hi + a * np.maximum(0.0, (meas.d + 0.3) - hi)
+        corridor = Corridor(ss.tolist(), lo.tolist(), hi.tolist())
+        self.corridor = corridor
+
+        s_ahead = min(meas.s + c.lane_lookahead, self.path.length)
+        own = float(lm.d_center[lm.index(s_ahead)])
+        targets = sorted(set(round(d, 2) for d in lm.lane_centres(s_ahead) + [own - c.nudge, own + c.nudge]))
+        return FrenetPlanner(self._lattice_copy(targets, self.lattice.durations)), corridor, own + c.d_ref
+
+    def _lattice_copy(self, d_targets, durations):
+        params = LatticeParams()
+        params.d_targets = list(d_targets)
+        params.durations = list(durations)
+        params.speed_deltas = self.lattice.speed_deltas
+        params.stop_durations = self.lattice.stop_durations
+        params.horizon, params.dt = self.lattice.horizon, self.lattice.dt
+        return params
 
     def _blocking_stop(self, s_now: float) -> float:
         """Route s where the rear axle must stop to stay block_gap behind the nearest obstacle that
@@ -196,13 +269,22 @@ class PlannerTracker:
                 best = min(best, v)
         return best
 
-    def _local_path(self, arr):
+    def _local_path(self, arr, prev_arr=None):
         """ReferencePath for the MPC: the ROUTE shifted sideways by the plan's d(s), sampled every
         local_step metres of s. Sampling by s (not by time) keeps the points evenly spaced even when
         the plan crawls or stops, and the part behind the car follows the route's own curvature."""
         c = self.cfg
         s_pl, d_pl = arr[:, S_], arr[:, D_]
         s0 = float(s_pl[0])
+        if prev_arr is not None:
+            # The new plan starts where the OLD plan says we are now, which can be a little ahead
+            # of the car (it may lag the plan longitudinally). Between the car and s0 the path
+            # must still be the old plan's d(s): holding d constant there would pull the car
+            # sideways early in the middle of a lane change.
+            m = (prev_arr[:, S_] < s0 - 0.05) & (prev_arr[:, S_] >= s0 - c.back_extension - 1.0)
+            if m.any():
+                s_pl = np.r_[prev_arr[m, S_], s_pl]
+                d_pl = np.r_[prev_arr[m, D_], d_pl]
         s_lo = max(0.0, s0 - c.back_extension)
         s_hi = min(self.path.length, max(float(s_pl[-1]), s0 + c.min_local_length))
         n = int((s_hi - s_lo) / c.local_step) + 1

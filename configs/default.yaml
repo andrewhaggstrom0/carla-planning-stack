@@ -54,6 +54,8 @@ planner:
   d_max: 1.5
   obstacle_range: 60.0  # m, actors farther than this are ignored
   prediction: ctrv      # ctrv | cv
+  use_lanes: true       # Step 7: lane corridor + lane-centre targets from the CARLA map
+  safety_margin: 0.5    # m, planned clearance to obstacles (tracking error eats some)
 
 scenario:
   obstacle: none        # none | parked

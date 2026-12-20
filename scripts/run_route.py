@@ -20,6 +20,7 @@ from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, Mot
                         wrap_angle)
 from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
+from carla_plan.lanes import build_lane_map
 from carla_plan.planning_loop import PlannerTracker
 from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
@@ -195,9 +196,15 @@ def main():
                                            carla.Transform(), attach_to=ego)
         col_sensor.listen(lambda e: collisions.append((e.frame, e.other_actor.type_id)))
         extras.append(col_sensor)
+        cp.safety_margin = cfg.planner.safety_margin
         if ctrl == "planner":
             tracker.collision = cp
-            tracker.limits.d_min, tracker.limits.d_max = cfg.planner.d_min, cfg.planner.d_max
+            if cfg.planner.use_lanes:
+                tracker.lane_map = build_lane_map(sim.map, path)
+                tracker.limits.d_min, tracker.limits.d_max = -10.0, 10.0   # the lane corridor decides
+                print("planner: lane-aware corridor from the CARLA map")
+            else:
+                tracker.limits.d_min, tracker.limits.d_max = cfg.planner.d_min, cfg.planner.d_max
         sim.tick()                       # let the parked car settle before driving
 
         if cfg.run.record:
@@ -319,11 +326,12 @@ def main():
     if ctrl == "planner":
         st = tracker.stats
         summary.update(
-            replans=st["replans"], replans_from_plan=st["from_plan"],
+            replans=st["replans"], replans_from_plan=st["from_plan"], replans_from_mixed=st["from_mixed"],
             replans_from_measured=st["from_measured"], replans_failed=st["failed"],
             mean_plan_ms=round(float(np.mean(st["plan_ms"])), 3) if st["plan_ms"] else None,
             obstacle_stop_replans=st["obstacle_stops"], emergency_ticks=st["emergency_ticks"],
             standstill_holds=st["standstill_holds"],
+            lateral_resets=st["lat_resets"],
             max_plan_ms=round(float(np.max(st["plan_ms"])), 3) if st["plan_ms"] else None,
             final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2),
             fail_at=st["fail_at"] or None)
