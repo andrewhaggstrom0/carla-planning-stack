@@ -135,11 +135,11 @@ TEST(Stopping, StopsExactlyAtTheStopLineAndNeverPassesIt) {
       EXPECT_EQ(r.evals[i].reason, Reject::PastStop);
 }
 
-TEST(Stopping, AddsOneStopCandidatePerLateralTargetAndStopDuration) {
+TEST(Stopping, AddsStopCandidatesPerLateralTargetStopDurationAndLateralDuration) {
   FrenetPlanner planner(LatticeParams{});
   auto with = planner.generate(straight_x(), cruising(8.0), 8.0, 60.0);
   auto without = planner.generate(straight_x(), cruising(8.0), 8.0);
-  EXPECT_EQ(with.size(), without.size() + 5u * 6u);
+  EXPECT_EQ(with.size(), without.size() + 5u * 6u * 3u);
 }
 
 TEST(Stopping, TooCloseToStopComfortablyIsRejectedNotReversed) {
@@ -147,4 +147,18 @@ TEST(Stopping, TooCloseToStopComfortablyIsRejectedNotReversed) {
   FrenetPlanner planner(LatticeParams{});
   auto r = plan(planner, straight_x(), cruising(8.0), 8.0, 0.0, {}, {}, 15.0);
   EXPECT_EQ(r.best, -1);
+}
+
+TEST(Stopping, LateralCorrectionIsNotStretchedOverTheLongStop) {
+  // 0.3 m off the path, stopping 30 m ahead: the stop takes ~7 s but the lateral return should not
+  FrenetPlanner planner(LatticeParams{});
+  FrenetState st = cruising(8.0);
+  st.d = 0.3;
+  auto r = plan(planner, straight_x(), st, 8.0, 0.0, {}, {}, 40.0);
+  ASSERT_GE(r.best, 0);
+  const auto& b = best(r);
+  EXPECT_TRUE(b.stopping);
+  EXPECT_GT(b.T, 5.0);                  // gentle stop...
+  EXPECT_LE(b.T_lat, 5.0 + 1e-12);      // ...but a normal-length lateral maneuver
+  EXPECT_NEAR(b.points[50].d, 0.0, 1e-9);  // back on the path by the end of the 5 s horizon
 }

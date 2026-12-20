@@ -54,6 +54,7 @@
       .def_readonly("d_target", &Trajectory::d_target)
       .def_readonly("v_target", &Trajectory::v_target)
       .def_readonly("T", &Trajectory::T)
+      .def_readonly("T_lat", &Trajectory::T_lat)
       .def_readonly("stopping", &Trajectory::stopping)
       .def_readonly("points", &Trajectory::points)
       // N x 9 numpy array: t, s, d, x, y, yaw, kappa, v, a  (one copy, cheap to plot or to feed MPC)

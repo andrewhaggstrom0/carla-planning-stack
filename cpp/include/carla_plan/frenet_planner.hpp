@@ -26,8 +26,9 @@ struct TrajectoryPoint {
 
 struct Trajectory {
   double d_target = 0.0, v_target = 0.0, T = 0.0;  // the lattice sample that produced it
+  double T_lat = 0.0;                               // lateral duration (== T unless stopping)
   bool stopping = false;                            // s(t) is a quintic that stops at s_stop
-  PolyTrajectory lat, lon;                          // d(t) quintic, s(t) quartic/quintic on [0, T]
+  PolyTrajectory lat, lon;                          // d(t) on [0, T_lat], s(t) on [0, T]
   std::vector<TrajectoryPoint> points;              // sampled every dt over the full horizon
 };
 
@@ -53,8 +54,10 @@ class FrenetPlanner {
 
   // One trajectory per (d_target, duration, speed target). Each starts exactly at `start`;
   // after its duration T it holds d = d_target and v = v_target to the end of the horizon.
-  // If s_stop is finite, also one STOPPING trajectory per (d_target, stop duration): a quintic
-  // s(t) that arrives at s_stop with zero speed and acceleration, then stays there.
+  // If s_stop is finite, also one STOPPING trajectory per (d_target, stop duration, lateral
+  // duration): a quintic s(t) that arrives at s_stop with zero speed and acceleration, then stays
+  // there. Its lateral quintic uses the normal `durations`, NOT the (long) stop duration: tied to a
+  // 7 s stop, every replan would restart a 7 s lateral move and the car would barely correct.
   std::vector<Trajectory> generate(const ReferencePath& path, const FrenetState& start,
                                    double v_desired,
                                    double s_stop = std::numeric_limits<double>::quiet_NaN()) const;

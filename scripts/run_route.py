@@ -1,7 +1,8 @@
-"""Drive a route with one of three lateral controllers, scored the same way (car-centre
+"""Drive a route with one of four controllers, scored the same way (car-centre
 Frenet d vs the smoothed path, steady driving only, s in [5 m, L - 5 m]):
   stanley      front-axle Stanley + PID on our speed profile
   mpc          rear-axle lateral MPC (OSQP) + the same PID and speed profile
+  planner      Frenet lattice planner at 10 Hz; MPC + PID track the chosen trajectory
   basic_agent  CARLA's BasicAgent baseline"""
 import argparse
 import csv
@@ -11,14 +12,15 @@ import carla
 import numpy as np
 from agents.navigation.basic_agent import BasicAgent
 
-from carla_plan import (LongitudinalPid, MpcController, MpcParams, PidGains, StanleyController,
-                        StanleyGains, VehicleParams, wrap_angle)
+from carla_plan import (LongitudinalPid, MpcController, MpcParams, PidGains, SpeedLimits,
+                        SpeedProfile, StanleyController, StanleyGains, VehicleParams, wrap_angle)
 from carla_plan.config import load_config
+from carla_plan.planning_loop import PlannerTracker
 from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
 from carla_plan.sim import CarlaSession
 
-CONTROLLERS = ("stanley", "mpc", "basic_agent")
+CONTROLLERS = ("stanley", "mpc", "planner", "basic_agent")
 SCORE_MARGIN_M = 5.0   # skip spawn transient and final stop when scoring
 CREEP_SPEED = 1.0      # m/s; profile starts here so the min-over-window target is never 0 at rest
 
@@ -65,6 +67,13 @@ def follow_spectator(world, tf):
     world.get_spectator().set_transform(carla.Transform(loc, carla.Rotation(pitch=-15, yaw=tf.rotation.yaw)))
 
 
+def draw_plan(world, arr, life_time):
+    """Chosen trajectory as orange dots (every 3rd point) slightly above the road."""
+    for row in arr[::3]:
+        world.debug.draw_point(carla.Location(x=float(row[3]), y=float(row[4]), z=0.5), size=0.06,
+                               color=carla.Color(255, 120, 0), life_time=life_time)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
@@ -99,13 +108,21 @@ def main():
         pid = LongitudinalPid(PidGains(kp=c.pid_kp, ki=c.pid_ki, kff=c.pid_kff, i_max=c.pid_i_max))
         if ctrl == "stanley":
             stanley = StanleyController(vp, StanleyGains(k=c.stanley_k, k_soft=c.stanley_k_soft))
-        elif ctrl == "mpc":
+        elif ctrl in ("mpc", "planner"):
             mp = MpcParams()
             mp.horizon, mp.dt, mp.ctrl_dt = int(c.mpc_horizon), c.mpc_dt, dt
             mp.q_ey, mp.q_epsi, mp.q_terminal = c.mpc_q_ey, c.mpc_q_epsi, c.mpc_q_terminal
             mp.r_delta, mp.r_rate, mp.max_steer_rate = c.mpc_r_delta, c.mpc_r_rate, c.mpc_max_steer_rate
             mp.understeer_gain = c.mpc_understeer_gain
             mpc = MpcController(vp, mp)
+            if ctrl == "planner":
+                # cruise profile: same curvature/accel limits, but no stop at the end of the route;
+                # the planner's stopping maneuvers bring the car to rest at the goal
+                v_max = cfg.route.target_speed_kmh / 3.6
+                cruise = SpeedProfile(path, SpeedLimits(v_max, c.a_lat_max, c.a_accel, c.a_decel),
+                                      CREEP_SPEED, v_max)
+                tracker = PlannerTracker(path, cruise, mpc, pid)
+                print(f"planner: stop line at s = {tracker.s_stop:.1f} m (rear axle)")
         else:
             agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
                                opt_dict={"ignore_traffic_lights": True, "ignore_stop_signs": True})
@@ -147,6 +164,20 @@ def main():
                     u = pid.step(v_ref, a_ref, v, dt)
                     control = carla.VehicleControl(throttle=max(u, 0.0), brake=max(-u, 0.0), steer=steer)
                     done = v_ref < 0.05 and v < 0.2  # plan says stop here, and we have stopped
+                elif ctrl == "planner":
+                    rx, ry = cx + geo["rear_offset"] * cyaw, cy + geo["rear_offset"] * syaw
+                    acc = ego.get_acceleration()
+                    a_long = acc.x * cyaw + acc.y * syaw
+                    replans_before = tracker.stats["replans"]
+                    steer, throttle, brake, info = tracker.step(tick * dt, rx, ry, yaw, v, a_long, dt)
+                    if tracker.stats["replans"] > replans_before and tracker.arr is not None \
+                            and tick % 10 == 0:
+                        draw_plan(sim.world, tracker.arr, life_time=0.5)
+                    v_ref, cte_ctrl = info["v_ref"], info["ey"]
+                    solve_ms.append(info["solve_ms"])
+                    unsolved += 0 if info["solved"] else 1
+                    control = carla.VehicleControl(throttle=throttle, brake=brake, steer=steer)
+                    done = info["done"]
                 else:
                     control = agent.run_step()
                     v_ref, cte_ctrl = cfg.route.target_speed_kmh / 3.6, float("nan")
@@ -192,9 +223,17 @@ def main():
         mean_speed_mps=round(float(np.mean(speeds)), 2),
         mean_solve_ms=round(float(np.mean(solve_ms)), 3) if solve_ms else None,
         max_solve_ms=round(float(np.max(solve_ms)), 3) if solve_ms else None,
-        unsolved_ticks=unsolved if ctrl == "mpc" else None,
+        unsolved_ticks=unsolved if ctrl in ("mpc", "planner") else None,
         vehicle=geo,
     )
+    if ctrl == "planner":
+        st = tracker.stats
+        summary.update(
+            replans=st["replans"], replans_from_plan=st["from_plan"],
+            replans_from_measured=st["from_measured"], replans_failed=st["failed"],
+            mean_plan_ms=round(float(np.mean(st["plan_ms"])), 3) if st["plan_ms"] else None,
+            max_plan_ms=round(float(np.max(st["plan_ms"])), 3) if st["plan_ms"] else None,
+            final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2))
     log.close(summary)
     for k, val in summary.items():
         if k != "vehicle" and val is not None:

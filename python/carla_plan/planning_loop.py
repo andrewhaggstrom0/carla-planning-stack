@@ -9,7 +9,6 @@ Two speed profiles: `cruise_profile` (curvature + accel limits, no stop at the e
 planner's desired speed; the goal is handled by the planner's stopping maneuvers (s_stop)."""
 from __future__ import annotations
 
-import math
 import time
 from dataclasses import dataclass
 
@@ -23,13 +22,19 @@ T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_
 
 
 def state_on_trajectory(traj, t: float) -> FrenetState:
-    """Frenet state the plan says the car has t seconds after the plan started."""
-    if t <= traj.T:
-        lat, lon = traj.lat, traj.lon
-        return FrenetState(s=lon.x(t), s_d=lon.dx(t), s_dd=lon.ddx(t),
-                           d=lat.x(t), d_d=lat.dx(t), d_dd=lat.ddx(t))
-    s_end = traj.lon.x(traj.T) + traj.v_target * (t - traj.T)
-    return FrenetState(s=s_end, s_d=traj.v_target, s_dd=0.0, d=traj.d_target, d_d=0.0, d_dd=0.0)
+    """Frenet state the plan says the car has t seconds after the plan started.
+    Lateral and longitudinal parts can have different durations (stopping maneuvers)."""
+    lat, lon = traj.lat, traj.lon
+    T_lat, T_lon = lat.duration, lon.duration
+    if t <= T_lat:
+        d, d_d, d_dd = lat.x(t), lat.dx(t), lat.ddx(t)
+    else:
+        d, d_d, d_dd = traj.d_target, 0.0, 0.0
+    if t <= T_lon:
+        s, s_d, s_dd = lon.x(t), lon.dx(t), lon.ddx(t)
+    else:
+        s, s_d, s_dd = lon.x(T_lon) + traj.v_target * (t - T_lon), traj.v_target, 0.0
+    return FrenetState(s=s, s_d=s_d, s_dd=s_dd, d=d, d_d=d_d, d_dd=d_dd)
 
 
 @dataclass
@@ -40,7 +45,9 @@ class TrackerConfig:
     max_v_drift: float = 1.5       # m/s  }
     speed_preview_s: float = 0.5   # s of look-ahead on the plan's speed (actuator lag)
     d_ref: float = 0.0             # preferred lateral offset (Step 7 will set this)
-    back_extension: float = 3.0    # m of straight line prepended behind the plan for the MPC
+    back_extension: float = 3.0    # m of route kept behind the plan start in the MPC's local path
+    local_step: float = 0.5        # m between local-path points (by arc length, not time)
+    min_local_length: float = 10.0 # m: local path reaches at least this far ahead (even when stopping)
     stop_margin: float = 1.0       # m: stop this far before the end of the route
 
 
@@ -96,18 +103,30 @@ class PlannerTracker:
 
         traj = res.best_trajectory()
         arr = traj.as_array()
-        # straight stub behind the plan so the MPC projection never clamps at the plan's start
-        yaw0 = arr[0, YAW_]
-        bx = arr[0, X_] - c.back_extension * math.cos(yaw0)
-        by = arr[0, Y_] - c.back_extension * math.sin(yaw0)
-        try:
-            local = ReferencePath(np.r_[bx, arr[:, X_]].tolist(), np.r_[by, arr[:, Y_]].tolist())
-        except ValueError:  # degenerate (e.g. stopped at the goal): keep the previous local path
-            local = self.local_path
+        local = self._local_path(arr)
         self.traj, self.arr, self.t_plan = traj, arr, t
-        if local is not None and local is not self.local_path:
-            self.local_path = local
-            self.s_local = c.back_extension
+        if local is not None:
+            self.local_path, self.s_local = local
+
+    def _local_path(self, arr):
+        """ReferencePath for the MPC: the ROUTE shifted sideways by the plan's d(s), sampled every
+        local_step metres of s. Sampling by s (not by time) keeps the points evenly spaced even when
+        the plan crawls or stops, and the part behind the car follows the route's own curvature."""
+        c = self.cfg
+        s_pl, d_pl = arr[:, S_], arr[:, D_]
+        s0 = float(s_pl[0])
+        s_lo = max(0.0, s0 - c.back_extension)
+        s_hi = min(self.path.length, max(float(s_pl[-1]), s0 + c.min_local_length))
+        n = int((s_hi - s_lo) / c.local_step) + 1
+        if n < 4:
+            return None
+        ss = np.linspace(s_lo, s_hi, n)
+        dd = np.interp(ss, s_pl, d_pl)    # before the plan: its first d; past its end: its last d
+        xy = np.array([self.path.to_cartesian(float(s), float(d)) for s, d in zip(ss, dd)])
+        try:
+            return ReferencePath(xy[:, 0].tolist(), xy[:, 1].tolist()), s0 - s_lo
+        except ValueError:
+            return None
 
     # ---------------------------------------------------------------- control
     def step(self, t, rear_x, rear_y, yaw, v, a, dt):

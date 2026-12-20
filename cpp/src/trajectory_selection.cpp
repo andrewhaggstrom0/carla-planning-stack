@@ -48,7 +48,7 @@ Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
   ev.feasible = true;
   const double dd = tr.d_target - d_ref;
   const double dv = tr.stopping ? 0.0 : tr.v_target - v_desired;
-  ev.c_lat = w.k_jerk * tr.lat.squared_jerk_integral() + w.k_time * tr.T + w.k_offset * dd * dd;
+  ev.c_lat = w.k_jerk * tr.lat.squared_jerk_integral() + w.k_time * tr.T_lat + w.k_offset * dd * dd;
   ev.c_lon = w.k_jerk * tr.lon.squared_jerk_integral() + w.k_time * tr.T + w.k_speed * dv * dv;
   ev.cost = w.k_lat * ev.c_lat + w.k_lon * ev.c_lon;
   return ev;

@@ -56,17 +56,19 @@ std::vector<Trajectory> FrenetPlanner::generate(const ReferencePath& path, const
   const bool stop = std::isfinite(s_stop);
   std::vector<Trajectory> out;
   out.reserve(p_.d_targets.size() *
-              (p_.durations.size() * p_.speed_deltas.size() + (stop ? p_.stop_durations.size() : 0)));
+              p_.durations.size() *
+              (p_.speed_deltas.size() + (stop ? p_.stop_durations.size() : 0)));
   const int n = static_cast<int>(std::round(p_.horizon / p_.dt)) + 1;
 
-  auto build = [&](const PolyTrajectory& lon, double T, double v_target, bool stopping,
-                   double d_target) {
+  auto build = [&](const PolyTrajectory& lon, double T, double T_lat, double v_target,
+                   bool stopping, double d_target) {
     Trajectory tr;
     tr.d_target = d_target;
     tr.v_target = v_target;
     tr.T = T;
+    tr.T_lat = T_lat;
     tr.stopping = stopping;
-    tr.lat = quintic(st.d, st.d_d, st.d_dd, d_target, 0.0, 0.0, T);
+    tr.lat = quintic(st.d, st.d_d, st.d_dd, d_target, 0.0, 0.0, T_lat);
     tr.lon = lon;
     tr.points.resize(n);
     std::vector<double> s_d(n), d_d(n);
@@ -77,11 +79,14 @@ std::vector<Trajectory> FrenetPlanner::generate(const ReferencePath& path, const
       if (t <= T) {
         p.s = lon.x(t);
         s_d[i] = lon.dx(t);
-        p.d = tr.lat.x(t);
-        d_d[i] = tr.lat.dx(t);
-      } else {  // hold the end state: settled at d_target, cruising at v_target (0 if stopped)
+      } else {  // hold the end state: cruising at v_target (0 if stopped)
         p.s = lon.x(T) + v_target * (t - T);
         s_d[i] = v_target;
+      }
+      if (t <= T_lat) {
+        p.d = tr.lat.x(t);
+        d_d[i] = tr.lat.dx(t);
+      } else {  // settled at d_target
         p.d = d_target;
         d_d[i] = 0.0;
       }
@@ -94,13 +99,14 @@ std::vector<Trajectory> FrenetPlanner::generate(const ReferencePath& path, const
     for (double dv : p_.speed_deltas) {  // velocity keeping: quartic to a target speed
       const double v_target = std::max(0.0, v_desired + dv);
       const PolyTrajectory lon = quartic(st.s, st.s_d, st.s_dd, v_target, 0.0, T);
-      for (double d_target : p_.d_targets) build(lon, T, v_target, false, d_target);
+      for (double d_target : p_.d_targets) build(lon, T, T, v_target, false, d_target);
     }
   }
   if (stop) {
     for (double T : p_.stop_durations) {  // stopping: quintic to (s_stop, 0, 0)
       const PolyTrajectory lon = quintic(st.s, st.s_d, st.s_dd, s_stop, 0.0, 0.0, T);
-      for (double d_target : p_.d_targets) build(lon, T, 0.0, true, d_target);
+      for (double T_lat : p_.durations)
+        for (double d_target : p_.d_targets) build(lon, T, T_lat, 0.0, true, d_target);
     }
   }
   return out;
