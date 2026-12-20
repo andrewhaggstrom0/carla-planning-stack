@@ -29,7 +29,14 @@ def plan_speed(path, cfg, v_start: float = 0.0) -> SpeedProfile:
 
 
 def desired_speed(prof, s: float, v_now: float, horizon_s: float = 5.0, n: int = 25) -> float:
-    """Planner's target speed: the slowest planned speed over the distance the next horizon_s
-    seconds will cover, so a corner (or the goal) shows up in the targets before the car reaches it."""
+    """Planner's target speed from the speed plan over the distance the next horizon_s seconds cover.
+    - Slowdowns ahead (corners): the slowest planned speed in that window, so they show up in time.
+    - Speed-ups (pulling away, leaving a corner): the planned speed at the far end of the window;
+      the stretch where the plan is still rising from the car's position is skipped, otherwise the
+      car would only ever target the (low) speed it already has and lag the plan."""
     reach = max(10.0, max(v_now, prof.speed(s)) * horizon_s)
-    return min(prof.speed(x) for x in np.linspace(s, s + reach, n))
+    vs = [prof.speed(x) for x in np.linspace(s, s + reach, n)]
+    k = 0
+    while k + 1 < n and vs[k + 1] >= vs[k] - 1e-6:
+        k += 1
+    return min(vs[k:])

@@ -1,0 +1,150 @@
+"""Closed-loop planning (Step 5.5): Frenet lattice planner at 10 Hz, MPC + PID track the chosen plan.
+
+Every `replan_every` ticks the planner runs from a start state taken from the PREVIOUS plan at the
+current time (if the car is still close to it) or from the measured state (if it has drifted). The
+chosen trajectory becomes a short local ReferencePath for the MPC; its speeds feed the PID.
+The planning reference point is the REAR axle, the same point the MPC tracks.
+
+Two speed profiles: `cruise_profile` (curvature + accel limits, no stop at the end) sets the
+planner's desired speed; the goal is handled by the planner's stopping maneuvers (s_stop)."""
+from __future__ import annotations
+
+import math
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from ._core import (CostWeights, FeasibilityLimits, FrenetPlanner, FrenetState, LatticeParams,
+                    ReferencePath, cartesian_to_frenet_state, plan)
+from .routing import desired_speed
+
+T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_array()
+
+
+def state_on_trajectory(traj, t: float) -> FrenetState:
+    """Frenet state the plan says the car has t seconds after the plan started."""
+    if t <= traj.T:
+        lat, lon = traj.lat, traj.lon
+        return FrenetState(s=lon.x(t), s_d=lon.dx(t), s_dd=lon.ddx(t),
+                           d=lat.x(t), d_d=lat.dx(t), d_dd=lat.ddx(t))
+    s_end = traj.lon.x(traj.T) + traj.v_target * (t - traj.T)
+    return FrenetState(s=s_end, s_d=traj.v_target, s_dd=0.0, d=traj.d_target, d_d=0.0, d_dd=0.0)
+
+
+@dataclass
+class TrackerConfig:
+    replan_every: int = 2          # ticks; 2 x 50 ms = 10 Hz
+    max_d_drift: float = 0.5       # m    } farther than any of these from the plan ->
+    max_s_drift: float = 2.0       # m    } replan from the measured state instead
+    max_v_drift: float = 1.5       # m/s  }
+    speed_preview_s: float = 0.5   # s of look-ahead on the plan's speed (actuator lag)
+    d_ref: float = 0.0             # preferred lateral offset (Step 7 will set this)
+    back_extension: float = 3.0    # m of straight line prepended behind the plan for the MPC
+    stop_margin: float = 1.0       # m: stop this far before the end of the route
+
+
+class PlannerTracker:
+    def __init__(self, route_path, cruise_profile, mpc, pid, lattice=None, limits=None,
+                 weights=None, cfg=None):
+        self.path, self.prof, self.mpc, self.pid = route_path, cruise_profile, mpc, pid
+        self.lattice = lattice or LatticeParams()
+        self.planner = FrenetPlanner(self.lattice)
+        self.limits = limits or FeasibilityLimits()
+        self.weights = weights or CostWeights()
+        self.cfg = cfg or TrackerConfig()
+        self.traj = None          # chosen Trajectory
+        self.arr = None           # its N x 9 array
+        self.t_plan = 0.0         # sim time the plan started
+        self.local_path = None    # ReferencePath through the plan (MPC tracks this)
+        self.s_local = 0.0        # rear-axle s on local_path (projection window centre)
+        self.s_route = 0.0        # rear-axle s on the route (projection window centre)
+        self.tick = 0
+        self.s_stop = route_path.length - self.cfg.stop_margin
+        self.holding = False      # reached the stop line: stop replanning, hold the brake
+        self.stats = dict(replans=0, from_plan=0, from_measured=0, failed=0, plan_ms=[])
+
+    # ---------------------------------------------------------------- planning
+    def _replan(self, t: float, meas: FrenetState) -> None:
+        c = self.cfg
+        start, source = meas, "measured"
+        if self.traj is not None:
+            p = state_on_trajectory(self.traj, t - self.t_plan)
+            if (abs(p.d - meas.d) < c.max_d_drift and abs(p.s - meas.s) < c.max_s_drift
+                    and abs(p.s_d - meas.s_d) < c.max_v_drift):
+                start, source = p, "plan"
+
+        def run(st):
+            # look ahead as far as the SHORTEST maneuver covers: far enough to slow for a corner
+            # in time, without crawling toward one that is still a full horizon away
+            v_des = desired_speed(self.prof, st.s, st.s_d, min(self.lattice.durations))
+            t0 = time.perf_counter()
+            r = plan(self.planner, self.path, st, v_des, c.d_ref, self.limits, self.weights,
+                     self.s_stop)
+            self.stats["plan_ms"].append((time.perf_counter() - t0) * 1e3)
+            return r
+
+        res = run(start)
+        if res.best < 0 and source == "plan":  # plan-based start infeasible: retry from reality
+            start, source = meas, "measured"
+            res = run(start)
+        self.stats["replans"] += 1
+        if res.best < 0:
+            self.stats["failed"] += 1      # keep following the previous plan
+            return
+        self.stats["from_" + source] += 1
+
+        traj = res.best_trajectory()
+        arr = traj.as_array()
+        # straight stub behind the plan so the MPC projection never clamps at the plan's start
+        yaw0 = arr[0, YAW_]
+        bx = arr[0, X_] - c.back_extension * math.cos(yaw0)
+        by = arr[0, Y_] - c.back_extension * math.sin(yaw0)
+        try:
+            local = ReferencePath(np.r_[bx, arr[:, X_]].tolist(), np.r_[by, arr[:, Y_]].tolist())
+        except ValueError:  # degenerate (e.g. stopped at the goal): keep the previous local path
+            local = self.local_path
+        self.traj, self.arr, self.t_plan = traj, arr, t
+        if local is not None and local is not self.local_path:
+            self.local_path = local
+            self.s_local = c.back_extension
+
+    # ---------------------------------------------------------------- control
+    def step(self, t, rear_x, rear_y, yaw, v, a, dt):
+        meas = cartesian_to_frenet_state(self.path, rear_x, rear_y, yaw, v, a,
+                                         self.s_route - 5.0, self.s_route + 20.0)
+        self.s_route = meas.s
+        if meas.s >= self.s_stop - 0.5 and self.traj is not None and self.traj.stopping:
+            self.holding = True
+        if not self.holding and (self.traj is None or self.tick % self.cfg.replan_every == 0):
+            self._replan(t, meas)
+        self.tick += 1
+
+        # lateral: MPC on the local path through the plan (route path until a plan exists)
+        if self.local_path is not None:
+            out = self.mpc.compute(self.local_path, None, rear_x, rear_y, yaw, v,
+                                   self.s_local - 5.0, self.s_local + 20.0)
+            self.s_local = out.s
+        else:
+            out = self.mpc.compute(self.path, None, rear_x, rear_y, yaw, v,
+                                   self.s_route - 5.0, self.s_route + 20.0)
+
+        # longitudinal: slowest planned speed over the next speed_preview_s of the plan
+        if self.holding:
+            v_ref, a_ref = 0.0, 0.0
+        elif self.arr is not None:
+            tr = t - self.t_plan
+            times = np.linspace(tr, tr + self.cfg.speed_preview_s, 6)
+            v_win = np.interp(times, self.arr[:, T_], self.arr[:, V_])
+            k = int(np.argmin(v_win))
+            v_ref = float(v_win[k])
+            a_ref = float(np.interp(times[k], self.arr[:, T_], self.arr[:, A_]))
+        else:
+            v_ref, a_ref = 0.0, 0.0
+        u = self.pid.step(v_ref, a_ref, v, dt)
+        stopped_at_goal = self.holding and v < 0.2
+        info = dict(v_ref=v_ref, ey=out.ey, solved=out.solved, solve_ms=out.solve_ms,
+                    s_route=meas.s, d_route=meas.d, done=stopped_at_goal,
+                    d_target=self.traj.d_target if self.traj is not None else float("nan"),
+                    stopping=bool(self.traj.stopping) if self.traj is not None else False)
+        return out.steer, max(u, 0.0), max(-u, 0.0), info
