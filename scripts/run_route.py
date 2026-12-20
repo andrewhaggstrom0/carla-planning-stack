@@ -270,7 +270,7 @@ def main():
             crossing = spawn_crossing_car(sim, path, c_s, 35.0, c_v)
             # release so both reach the conflict point together (us at the 5 m/s junction approach)
             crossing["release_s"] = (crossing["s_conflict"] - crossing["dist"] * 5.0 / (c_v / 3.6)
-                                     + float(_os.environ.get("CROSS_LEAD", -15.0))   # TM needs ~2 s to get going)
+                                     + float(_os.environ.get("CROSS_LEAD", -15.0)))   # TM needs ~2 s to get going
             extras.append(crossing["car"])
         elif sc.obstacle != "none":
             raise SystemExit(f"scenario.obstacle must be none, parked, lead or crossing, got {sc.obstacle!r}")
