@@ -136,7 +136,8 @@ PYBIND11_MODULE(_core, m) {
       .def_readwrite("r_delta", &MpcParams::r_delta)
       .def_readwrite("r_rate", &MpcParams::r_rate)
       .def_readwrite("max_steer_rate", &MpcParams::max_steer_rate)
-      .def_readwrite("v_min", &MpcParams::v_min);
+      .def_readwrite("v_min", &MpcParams::v_min)
+      .def_readwrite("understeer_gain", &MpcParams::understeer_gain);
 
   py::class_<MpcOutput>(m, "MpcOutput")
       .def_readonly("steer", &MpcOutput::steer)

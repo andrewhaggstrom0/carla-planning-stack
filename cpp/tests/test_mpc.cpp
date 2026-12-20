@@ -120,3 +120,37 @@ TEST(Mpc, SolvesFast) {
   auto tr = run_closed_loop(straight_x(), {0.0, 1.0, 0.0}, 5.0, 3.0, c);
   EXPECT_LT(tr.max_ms, 20.0);  // budget per 50 ms tick
 }
+
+// Plant with understeer: the tires deliver delta - K_plant * a_lat, a_lat = v * yaw_rate.
+TEST(Mpc, UndersteerGainRemovesSteadyCurveOffset) {
+  const double R = 25.0, v = 8.0, K_plant = 0.011, L = 2.875, dt = 0.05;
+  auto run = [&](double K_ctrl) {
+    MpcParams p;
+    p.understeer_gain = K_ctrl;
+    MpcController c({L, 1.22}, p);
+    auto path = circle(R, 359);
+    Bicycle b{R, 0.0, kPi / 2};
+    double s_prev = 0.0, yaw_rate = 0.0, worst = 0.0;
+    for (int i = 0; i < static_cast<int>(14.0 / dt); ++i) {
+      const auto out = c.compute(path, nullptr, b.xr, b.yr, b.th, v, s_prev - 5.0, s_prev + 20.0);
+      s_prev = out.s;
+      if (i * dt > 10.0) worst = std::max(worst, std::abs(out.ey));
+      const double delta_eff = out.delta - K_plant * v * yaw_rate;
+      yaw_rate = v / L * std::tan(delta_eff);
+      // exact arc integration (forward Euler spirals outward at this speed and fakes an offset)
+      const double th1 = b.th + yaw_rate * dt;
+      if (std::abs(yaw_rate) > 1e-9) {
+        b.xr += v / yaw_rate * (std::sin(th1) - std::sin(b.th));
+        b.yr -= v / yaw_rate * (std::cos(th1) - std::cos(b.th));
+      } else {
+        b.xr += v * std::cos(b.th) * dt;
+        b.yr += v * std::sin(b.th) * dt;
+      }
+      b.th = th1;
+    }
+    return worst;
+  };
+  const double without = run(0.0), with = run(K_plant);
+  EXPECT_GT(without, 0.07);        // model mismatch -> car runs wide (~0.10 m here)
+  EXPECT_LT(with, 0.01);           // matched feedforward removes it
+}

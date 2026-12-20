@@ -36,7 +36,7 @@ MpcOutput MpcController::compute(const ReferencePath& path, const SpeedProfile* 
     const double vplan = (k == 0 || prof == nullptr) ? v : prof->speed(s);
     vk[k] = std::max(p_.v_min, vplan);
     const double kappa = path.curvature(s);
-    dff[k] = std::atan(L * kappa);
+    dff[k] = std::atan(L * kappa) + p_.understeer_gain * vk[k] * vk[k] * kappa;
     const double c = 1.0 + (L * kappa) * (L * kappa);
     const double b = vk[k] * c / L;           // e_psi' = b * (delta - delta_ff)
     b2[k] = b * dt;                           // ZOH of the double integrator

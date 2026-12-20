@@ -12,7 +12,8 @@ namespace carla_plan {
 //   state x = [e_y, e_psi]  (Frenet d and heading error),  input u = delta (road-wheel angle)
 //   e_y'   = v * e_psi
 //   e_psi' = v/L * tan(delta) - v*kappa  ~=  (v * c / L) * (delta - delta_ff),
-//   delta_ff = atan(L*kappa),  c = 1 + (L*kappa)^2   (tan linearized around the feedforward)
+//   delta_ff = atan(L*kappa) + K*v^2*kappa,  c = 1 + (L*kappa)^2   (linearized around the feedforward;
+//   K = understeer gradient: real tires need extra steer proportional to lateral acceleration)
 // Discretized with zero-order hold; QP solved with OSQP every call.
 //   min  sum_k x_k' Q x_k  +  r_delta * (delta_k - delta_ff_k)^2  +  r_rate * (delta_k - delta_{k-1})^2
 //   s.t. dynamics, |delta| <= max_steer, |delta_k - delta_{k-1}| <= max_steer_rate * dt
@@ -28,6 +29,7 @@ struct MpcParams {
   double r_rate = 20.0;          // per rad^2 steer change between steps
   double max_steer_rate = 1.0;   // rad/s road-wheel angle
   double v_min = 1.0;            // m/s floor for the model (B ~ v vanishes at standstill)
+  double understeer_gain = 0.0;  // K [rad per m/s^2]: extra steer K * v^2 * kappa (fit from logs)
 };
 
 struct MpcOutput {

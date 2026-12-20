@@ -31,7 +31,7 @@ control:
   a_lat_max: 2.5              # m/s^2, comfortable cornering
   a_accel: 1.5                # m/s^2
   a_decel: 3.0                # m/s^2, comfortable braking
-  controller: stanley         # stanley | basic_agent
+  controller: mpc             # mpc | stanley | basic_agent
   stanley_k: 1.0
   stanley_k_soft: 1.0
   pid_kp: 0.5
@@ -47,3 +47,4 @@ control:
   mpc_r_delta: 0.5            # deviation from curvature feedforward
   mpc_r_rate: 20.0            # steer change between steps
   mpc_max_steer_rate: 1.0     # rad/s road-wheel angle (hard limit)
+  mpc_understeer_gain: 0.0112   # rad/(m/s^2), fit by scripts/fit_understeer.py on Town03 run

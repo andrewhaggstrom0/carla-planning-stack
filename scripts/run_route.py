@@ -104,6 +104,7 @@ def main():
             mp.horizon, mp.dt, mp.ctrl_dt = int(c.mpc_horizon), c.mpc_dt, dt
             mp.q_ey, mp.q_epsi, mp.q_terminal = c.mpc_q_ey, c.mpc_q_epsi, c.mpc_q_terminal
             mp.r_delta, mp.r_rate, mp.max_steer_rate = c.mpc_r_delta, c.mpc_r_rate, c.mpc_max_steer_rate
+            mp.understeer_gain = c.mpc_understeer_gain
             mpc = MpcController(vp, mp)
         else:
             agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
