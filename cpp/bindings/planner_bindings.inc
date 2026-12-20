@@ -1,0 +1,122 @@
+  // ---------------- Frenet lattice planner (Step 5) ----------------
+  using carla_plan::CostWeights;
+  using carla_plan::Evaluation;
+  using carla_plan::FeasibilityLimits;
+  using carla_plan::FrenetPlanner;
+  using carla_plan::FrenetState;
+  using carla_plan::LatticeParams;
+  using carla_plan::PlanResult;
+  using carla_plan::Reject;
+  using carla_plan::Trajectory;
+  using carla_plan::TrajectoryPoint;
+
+  py::class_<FrenetState>(m, "FrenetState")
+      .def(py::init([](double s, double s_d, double s_dd, double d, double d_d, double d_dd) {
+             return FrenetState{s, s_d, s_dd, d, d_d, d_dd};
+           }),
+           py::arg("s") = 0.0, py::arg("s_d") = 0.0, py::arg("s_dd") = 0.0, py::arg("d") = 0.0,
+           py::arg("d_d") = 0.0, py::arg("d_dd") = 0.0)
+      .def_readwrite("s", &FrenetState::s)
+      .def_readwrite("s_d", &FrenetState::s_d)
+      .def_readwrite("s_dd", &FrenetState::s_dd)
+      .def_readwrite("d", &FrenetState::d)
+      .def_readwrite("d_d", &FrenetState::d_d)
+      .def_readwrite("d_dd", &FrenetState::d_dd)
+      .def("__repr__", [](const FrenetState& f) {
+        return "FrenetState(s=" + std::to_string(f.s) + ", s_d=" + std::to_string(f.s_d) +
+               ", d=" + std::to_string(f.d) + ", d_d=" + std::to_string(f.d_d) + ")";
+      });
+
+  py::class_<TrajectoryPoint>(m, "TrajectoryPoint")
+      .def_readonly("t", &TrajectoryPoint::t)
+      .def_readonly("s", &TrajectoryPoint::s)
+      .def_readonly("d", &TrajectoryPoint::d)
+      .def_readonly("x", &TrajectoryPoint::x)
+      .def_readonly("y", &TrajectoryPoint::y)
+      .def_readonly("yaw", &TrajectoryPoint::yaw)
+      .def_readonly("kappa", &TrajectoryPoint::kappa)
+      .def_readonly("v", &TrajectoryPoint::v)
+      .def_readonly("a", &TrajectoryPoint::a);
+
+  py::class_<Trajectory>(m, "Trajectory")
+      .def_readonly("d_target", &Trajectory::d_target)
+      .def_readonly("v_target", &Trajectory::v_target)
+      .def_readonly("T", &Trajectory::T)
+      .def_readonly("points", &Trajectory::points)
+      // N x 9 numpy array: t, s, d, x, y, yaw, kappa, v, a  (one copy, cheap to plot or to feed MPC)
+      .def("as_array", [](const Trajectory& tr) {
+        const auto n = static_cast<py::ssize_t>(tr.points.size());
+        py::array_t<double> arr({n, static_cast<py::ssize_t>(9)});
+        auto a = arr.mutable_unchecked<2>();
+        for (py::ssize_t i = 0; i < n; ++i) {
+          const auto& p = tr.points[static_cast<std::size_t>(i)];
+          const double row[9] = {p.t, p.s, p.d, p.x, p.y, p.yaw, p.kappa, p.v, p.a};
+          for (py::ssize_t j = 0; j < 9; ++j) a(i, j) = row[j];
+        }
+        return arr;
+      });
+
+  py::class_<LatticeParams>(m, "LatticeParams")
+      .def(py::init<>())
+      .def_readwrite("d_targets", &LatticeParams::d_targets)
+      .def_readwrite("durations", &LatticeParams::durations)
+      .def_readwrite("speed_deltas", &LatticeParams::speed_deltas)
+      .def_readwrite("horizon", &LatticeParams::horizon)
+      .def_readwrite("dt", &LatticeParams::dt);
+
+  py::class_<FrenetPlanner>(m, "FrenetPlanner")
+      .def(py::init<LatticeParams>(), py::arg("params"))
+      .def("generate", &FrenetPlanner::generate, py::arg("path"), py::arg("start"),
+           py::arg("v_desired"));
+
+  m.def("cartesian_to_frenet_state", &carla_plan::cartesian_to_frenet_state, py::arg("path"),
+        py::arg("x"), py::arg("y"), py::arg("yaw"), py::arg("v"), py::arg("a"), py::arg("s_lo"),
+        py::arg("s_hi"));
+
+  py::class_<FeasibilityLimits>(m, "FeasibilityLimits")
+      .def(py::init<>())
+      .def_readwrite("v_max", &FeasibilityLimits::v_max)
+      .def_readwrite("a_max", &FeasibilityLimits::a_max)
+      .def_readwrite("a_min", &FeasibilityLimits::a_min)
+      .def_readwrite("kappa_max", &FeasibilityLimits::kappa_max)
+      .def_readwrite("a_lat_max", &FeasibilityLimits::a_lat_max)
+      .def_readwrite("d_min", &FeasibilityLimits::d_min)
+      .def_readwrite("d_max", &FeasibilityLimits::d_max);
+
+  py::class_<CostWeights>(m, "CostWeights")
+      .def(py::init<>())
+      .def_readwrite("k_jerk", &CostWeights::k_jerk)
+      .def_readwrite("k_time", &CostWeights::k_time)
+      .def_readwrite("k_offset", &CostWeights::k_offset)
+      .def_readwrite("k_speed", &CostWeights::k_speed)
+      .def_readwrite("k_lat", &CostWeights::k_lat)
+      .def_readwrite("k_lon", &CostWeights::k_lon);
+
+  py::enum_<Reject>(m, "Reject")
+      .value("NONE", Reject::None)
+      .value("SPEED", Reject::Speed)
+      .value("ACCEL", Reject::Accel)
+      .value("CURVATURE", Reject::Curvature)
+      .value("LATERAL_ACCEL", Reject::LateralAccel)
+      .value("LATERAL_BOUND", Reject::LateralBound);
+
+  py::class_<Evaluation>(m, "Evaluation")
+      .def_readonly("feasible", &Evaluation::feasible)
+      .def_readonly("reason", &Evaluation::reason)
+      .def_readonly("bad_index", &Evaluation::bad_index)
+      .def_readonly("cost", &Evaluation::cost)
+      .def_readonly("c_lat", &Evaluation::c_lat)
+      .def_readonly("c_lon", &Evaluation::c_lon);
+
+  py::class_<PlanResult>(m, "PlanResult")
+      .def_readonly("candidates", &PlanResult::candidates)  // copies all 45: use for plots only
+      .def_readonly("evals", &PlanResult::evals)
+      .def_readonly("best", &PlanResult::best)
+      .def_readonly("n_feasible", &PlanResult::n_feasible)
+      .def("best_trajectory", [](const PlanResult& r) -> py::object {  // cheap: one copy, or None
+        if (r.best < 0) return py::none();
+        return py::cast(r.candidates[static_cast<std::size_t>(r.best)]);
+      });
+
+  m.def("plan", &carla_plan::plan, py::arg("planner"), py::arg("path"), py::arg("start"),
+        py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"));

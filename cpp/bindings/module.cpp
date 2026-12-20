@@ -1,11 +1,14 @@
 #include <pybind11/eigen.h>
+#include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
 #include <limits>
 
 #include "carla_plan/control.hpp"
+#include "carla_plan/frenet_planner.hpp"
 #include "carla_plan/geometry.hpp"
+#include "carla_plan/trajectory_selection.hpp"
 #include "carla_plan/mpc.hpp"
 #include "carla_plan/path_smoothing.hpp"
 #include "carla_plan/reference_path.hpp"
@@ -156,4 +159,6 @@ PYBIND11_MODULE(_core, m) {
            py::arg("rear_x"), py::arg("rear_y"), py::arg("yaw"), py::arg("v"), py::arg("s_lo"),
            py::arg("s_hi"))
       .def("reset", &MpcController::reset);
+
+#include "planner_bindings.inc"
 }
