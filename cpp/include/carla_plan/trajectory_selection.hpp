@@ -1,0 +1,54 @@
+#pragma once
+
+#include <vector>
+
+#include "carla_plan/frenet_planner.hpp"
+
+namespace carla_plan {
+
+// Hard limits: a candidate violating any of them at any point is discarded.
+struct FeasibilityLimits {
+  double v_max = 12.0;      // m/s
+  double a_max = 2.0;       // m/s^2 tangential acceleration
+  double a_min = -4.0;      // m/s^2 tangential (braking is negative)
+  double kappa_max = 0.2;   // 1/m, ~ the car's tightest turn
+  double a_lat_max = 4.0;   // m/s^2, v^2 * |kappa| (hard limit; the speed profile plans 2.5)
+  double d_min = -4.5;      // m, drivable corridor around the reference path
+  double d_max = 4.5;
+};
+
+// Werling-style cost: lateral and longitudinal parts, each = jerk + time + target-deviation terms.
+struct CostWeights {
+  double k_jerk = 0.1;    // per (m/s^3)^2 * s, squared-jerk integral
+  double k_time = 0.1;    // per s of maneuver duration T (favours finishing sooner)
+  double k_offset = 1.0;  // per m^2 of (d_target - d_ref)^2
+  double k_speed = 1.0;   // per (m/s)^2 of (v_target - v_desired)^2
+  double k_lat = 1.0;     // weight of the lateral part
+  double k_lon = 1.0;     // weight of the longitudinal part
+};
+
+enum class Reject { None = 0, Speed, Accel, Curvature, LateralAccel, LateralBound };
+
+struct Evaluation {
+  bool feasible = false;
+  Reject reason = Reject::None;
+  int bad_index = -1;  // first point that violated a limit
+  double cost = 0.0;
+  double c_lat = 0.0, c_lon = 0.0;  // the two parts, before k_lat / k_lon weighting
+};
+
+Evaluation evaluate(const Trajectory& tr, double v_desired, double d_ref,
+                    const FeasibilityLimits& lim, const CostWeights& w);
+
+struct PlanResult {
+  std::vector<Trajectory> candidates;
+  std::vector<Evaluation> evals;  // same order as candidates
+  int best = -1;                  // index into candidates, -1 if none feasible
+  int n_feasible = 0;
+};
+
+// Generate the lattice, evaluate every candidate, keep the cheapest feasible one.
+PlanResult plan(const FrenetPlanner& planner, const ReferencePath& path, const FrenetState& start,
+                double v_desired, double d_ref, const FeasibilityLimits& lim, const CostWeights& w);
+
+}  // namespace carla_plan
