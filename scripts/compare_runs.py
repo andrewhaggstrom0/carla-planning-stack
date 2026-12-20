@@ -5,7 +5,7 @@ from pathlib import Path
 
 KEYS = ["controller", "reached_goal", "sim_time_s", "mean_abs_lat_err_m", "p95_abs_lat_err_m",
         "max_abs_lat_err_m", "mean_abs_heading_err_deg", "p95_abs_lat_accel", "max_abs_lat_accel",
-        "mean_speed_mps"]
+        "mean_speed_mps", "mean_solve_ms", "max_solve_ms", "unsolved_ticks"]
 
 
 def main():

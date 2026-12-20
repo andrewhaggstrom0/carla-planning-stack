@@ -1,6 +1,8 @@
-"""Drive a route with our stack (Stanley + PID on a smoothed path + speed profile) or with
-CARLA's BasicAgent, scoring both the same way: car-centre Frenet d vs the smoothed path,
-over steady driving only (s in [5 m, L - 5 m])."""
+"""Drive a route with one of three lateral controllers, scored the same way (car-centre
+Frenet d vs the smoothed path, steady driving only, s in [5 m, L - 5 m]):
+  stanley      front-axle Stanley + PID on our speed profile
+  mpc          rear-axle lateral MPC (OSQP) + the same PID and speed profile
+  basic_agent  CARLA's BasicAgent baseline"""
 import argparse
 import csv
 import math
@@ -9,19 +11,20 @@ import carla
 import numpy as np
 from agents.navigation.basic_agent import BasicAgent
 
-from carla_plan import (LongitudinalPid, PidGains, StanleyController, StanleyGains, VehicleParams,
-                        wrap_angle)
+from carla_plan import (LongitudinalPid, MpcController, MpcParams, PidGains, StanleyController,
+                        StanleyGains, VehicleParams, wrap_angle)
 from carla_plan.config import load_config
 from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
 from carla_plan.sim import CarlaSession
 
+CONTROLLERS = ("stanley", "mpc", "basic_agent")
 SCORE_MARGIN_M = 5.0   # skip spawn transient and final stop when scoring
 CREEP_SPEED = 1.0      # m/s; profile starts here so the min-over-window target is never 0 at rest
 
 
 def vehicle_geometry(ego):
-    """Wheelbase, max road-wheel angle, and front-axle offset along the heading, from CARLA physics."""
+    """Wheelbase, max road-wheel angle, and axle offsets along the heading, from CARLA physics."""
     wheels = ego.get_physics_control().wheels
     raw = [np.array([w.position.x, w.position.y]) for w in wheels]
     scale = 0.01 if np.linalg.norm((raw[0] + raw[1]) / 2 - (raw[2] + raw[3]) / 2) > 50 else 1.0  # cm?
@@ -34,6 +37,7 @@ def vehicle_geometry(ego):
     return dict(wheelbase=float(np.linalg.norm(front - rear)),
                 max_steer=math.radians(wheels[0].max_steer_angle),
                 front_offset=float((front - loc) @ fwd),
+                rear_offset=float((rear - loc) @ fwd),
                 wheel_units="cm" if scale == 0.01 else "m")
 
 
@@ -67,9 +71,10 @@ def main():
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL")
     args = ap.parse_args()
     cfg = load_config(args.config, args.set)
-    ctrl = cfg.control.controller
-    if ctrl not in ("stanley", "basic_agent"):
-        raise SystemExit(f"control.controller must be stanley or basic_agent, got {ctrl!r}")
+    c = cfg.control
+    ctrl = c.controller
+    if ctrl not in CONTROLLERS:
+        raise SystemExit(f"control.controller must be one of {CONTROLLERS}, got {ctrl!r}")
     cfg.run.name = f"{cfg.run.name}_{ctrl}"
     log = RunLogger(cfg)
     print("run dir:", log.dir)
@@ -90,12 +95,16 @@ def main():
             sim.world.debug.draw_point(carla.Location(x=p[0], y=p[1], z=0.3), size=0.08,
                                        color=carla.Color(0, 200, 255), life_time=200.0)
 
+        vp = VehicleParams(wheelbase=geo["wheelbase"], max_steer=geo["max_steer"])
+        pid = LongitudinalPid(PidGains(kp=c.pid_kp, ki=c.pid_ki, kff=c.pid_kff, i_max=c.pid_i_max))
         if ctrl == "stanley":
-            stanley = StanleyController(
-                VehicleParams(wheelbase=geo["wheelbase"], max_steer=geo["max_steer"]),
-                StanleyGains(k=cfg.control.stanley_k, k_soft=cfg.control.stanley_k_soft))
-            pid = LongitudinalPid(PidGains(kp=cfg.control.pid_kp, ki=cfg.control.pid_ki,
-                                           kff=cfg.control.pid_kff, i_max=cfg.control.pid_i_max))
+            stanley = StanleyController(vp, StanleyGains(k=c.stanley_k, k_soft=c.stanley_k_soft))
+        elif ctrl == "mpc":
+            mp = MpcParams()
+            mp.horizon, mp.dt, mp.ctrl_dt = int(c.mpc_horizon), c.mpc_dt, dt
+            mp.q_ey, mp.q_epsi, mp.q_terminal = c.mpc_q_ey, c.mpc_q_epsi, c.mpc_q_terminal
+            mp.r_delta, mp.r_rate, mp.max_steer_rate = c.mpc_r_delta, c.mpc_r_rate, c.mpc_max_steer_rate
+            mpc = MpcController(vp, mp)
         else:
             agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
                                opt_dict={"ignore_traffic_lights": True, "ignore_stop_signs": True})
@@ -104,8 +113,8 @@ def main():
         if cfg.run.record:
             sim.client.start_recorder(f"{log.run_id}.log")
 
-        s_front, s_center, reached, tick = 0.0, 0.0, False, 0
-        lat, herr_abs, alat, speeds, s_hist = [], [], [], [], []
+        s_ctrl, s_center, reached, tick = 0.0, 0.0, False, 0
+        lat, herr_abs, alat, speeds, s_hist, solve_ms, unsolved = [], [], [], [], [], [], 0
         try:
             for tick in range(cfg.run.max_ticks):
                 tf = ego.get_transform()
@@ -113,25 +122,33 @@ def main():
                 v = math.hypot(vel.x, vel.y)
                 yaw = math.radians(tf.rotation.yaw)
                 cx, cy = tf.location.x, tf.location.y
+                cyaw, syaw = math.cos(yaw), math.sin(yaw)
 
                 fc = path.to_frenet(cx, cy, s_center - 5.0, s_center + 20.0)  # scoring
                 s_center = fc.s
                 herr = wrap_angle(yaw - path.heading(fc.s))
 
-                if ctrl == "stanley":
-                    fx = cx + geo["front_offset"] * math.cos(yaw)
-                    fy = cy + geo["front_offset"] * math.sin(yaw)
-                    out = stanley.compute(path, fx, fy, yaw, v, s_front - 5.0, s_front + 20.0)
-                    s_front, cte_front = out.s, out.cte
-                    s_look = s_front + max(2.0, v * cfg.control.speed_preview_s)
+                if ctrl in ("stanley", "mpc"):
+                    if ctrl == "stanley":
+                        fx, fy = cx + geo["front_offset"] * cyaw, cy + geo["front_offset"] * syaw
+                        out = stanley.compute(path, fx, fy, yaw, v, s_ctrl - 5.0, s_ctrl + 20.0)
+                        s_ctrl, cte_ctrl, steer = out.s, out.cte, out.steer
+                        s_front = s_ctrl
+                    else:
+                        rx, ry = cx + geo["rear_offset"] * cyaw, cy + geo["rear_offset"] * syaw
+                        out = mpc.compute(path, prof, rx, ry, yaw, v, s_ctrl - 5.0, s_ctrl + 20.0)
+                        s_ctrl, cte_ctrl, steer = out.s, out.ey, out.steer
+                        s_front = s_ctrl + geo["wheelbase"]
+                        solve_ms.append(out.solve_ms)
+                        unsolved += 0 if out.solved else 1
+                    s_look = s_front + max(2.0, v * c.speed_preview_s)
                     v_ref, a_ref = speed_target(prof, s_front, s_look)
                     u = pid.step(v_ref, a_ref, v, dt)
-                    control = carla.VehicleControl(throttle=max(u, 0.0), brake=max(-u, 0.0),
-                                                   steer=out.steer)
+                    control = carla.VehicleControl(throttle=max(u, 0.0), brake=max(-u, 0.0), steer=steer)
                     done = v_ref < 0.05 and v < 0.2  # plan says stop here, and we have stopped
                 else:
                     control = agent.run_step()
-                    v_ref, cte_front = cfg.route.target_speed_kmh / 3.6, float("nan")
+                    v_ref, cte_ctrl = cfg.route.target_speed_kmh / 3.6, float("nan")
                     done = agent.done()
 
                 ego.apply_control(control)
@@ -143,7 +160,7 @@ def main():
                 lat.append(fc.d); herr_abs.append(abs(herr)); alat.append(abs(a_lat))
                 speeds.append(v); s_hist.append(fc.s)
                 log.log(dict(frame=frame, t=round(tick * dt, 3), x=cx, y=cy, yaw=yaw, speed=v,
-                             s=fc.s, v_ref=v_ref, cte_front=cte_front, a_lat=a_lat,
+                             s=fc.s, v_ref=v_ref, cte_front=cte_ctrl, a_lat=a_lat,
                              steer=control.steer, throttle=control.throttle, brake=control.brake,
                              lat_err=fc.d, heading_err=herr, route_idx=-1))
                 follow_spectator(sim.world, tf)
@@ -172,11 +189,14 @@ def main():
         p95_abs_lat_accel=round(float(np.percentile(aa, 95)), 2),
         max_abs_lat_accel=round(float(aa.max()), 2),
         mean_speed_mps=round(float(np.mean(speeds)), 2),
+        mean_solve_ms=round(float(np.mean(solve_ms)), 3) if solve_ms else None,
+        max_solve_ms=round(float(np.max(solve_ms)), 3) if solve_ms else None,
+        unsolved_ticks=unsolved if ctrl == "mpc" else None,
         vehicle=geo,
     )
     log.close(summary)
     for k, val in summary.items():
-        if k != "vehicle":
+        if k != "vehicle" and val is not None:
             print(f"  {k}: {val}")
 
 
