@@ -227,3 +227,26 @@
         py::arg("v_desired"), py::arg("d_ref"), py::arg("limits"), py::arg("weights"),
         py::arg("s_stop") = nan, py::arg("predictions") = std::vector<Prediction>{},
         py::arg("collision") = CollisionParams{}, py::arg("corridor") = Corridor{});
+
+    // ---- IDM car following (7.3) ----
+    py::class_<carla_plan::IdmParams>(m, "IdmParams")
+        .def(py::init<>())
+        .def_readwrite("v0", &carla_plan::IdmParams::v0)
+        .def_readwrite("T", &carla_plan::IdmParams::T)
+        .def_readwrite("s0", &carla_plan::IdmParams::s0)
+        .def_readwrite("a", &carla_plan::IdmParams::a)
+        .def_readwrite("b", &carla_plan::IdmParams::b)
+        .def_readwrite("delta", &carla_plan::IdmParams::delta)
+        .def_readwrite("a_min", &carla_plan::IdmParams::a_min);
+    py::class_<carla_plan::IdmRollout>(m, "IdmRollout")
+        .def_readonly("t", &carla_plan::IdmRollout::t)
+        .def_readonly("s", &carla_plan::IdmRollout::s)
+        .def_readonly("v", &carla_plan::IdmRollout::v)
+        .def_readonly("a", &carla_plan::IdmRollout::a);
+    m.def("idm_desired_gap", &carla_plan::idm_desired_gap,
+          py::arg("v"), py::arg("v_lead"), py::arg("params") = carla_plan::IdmParams());
+    m.def("idm_accel", &carla_plan::idm_accel,
+          py::arg("v"), py::arg("v_lead"), py::arg("gap"), py::arg("params") = carla_plan::IdmParams());
+    m.def("idm_rollout", &carla_plan::idm_rollout,
+          py::arg("s_ego_front"), py::arg("v_ego"), py::arg("lead_s"), py::arg("lead_v"),
+          py::arg("horizon") = 5.0, py::arg("dt") = 0.1, py::arg("params") = carla_plan::IdmParams());

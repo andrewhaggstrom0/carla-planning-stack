@@ -13,6 +13,7 @@
 #include "carla_plan/path_smoothing.hpp"
 #include "carla_plan/reference_path.hpp"
 #include "carla_plan/speed_profile.hpp"
+#include "carla_plan/idm.hpp"
 
 namespace py = pybind11;
 using carla_plan::Frenet;
