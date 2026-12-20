@@ -70,8 +70,45 @@ def test_far_blocker_beyond_junction_sets_no_stop():
 def test_off_route_lane_returns_before_junction_logic():
     f = BehaviorFSM()
     f._lane_t0 = -10.0
-    dr = f.step(jobs(0.0, 100.0, d=-3.5, own=LaneOption(-3.5), right=LaneOption(0.0), route_d=0.0))
+    side = dict(d=-3.5, own=LaneOption(-3.5), right=LaneOption(0.0), route_d=0.0)
+    dr = f.step(jobs(0.0, 100.0, own_lane_end=15.0, **side))      # lane ends: return first
     assert dr.state == State.CHANGE_RIGHT and dr.d_target == 0.0
+    g = BehaviorFSM(); g._lane_t0 = -10.0
+    dr = g.step(jobs(0.0, 100.0, **side))                          # lane continues: junction logic here
+    assert dr.state == State.JUNCTION_APPROACH and dr.d_target == -3.5
+
+
+def test_no_pass_when_junction_too_close():
+    f = BehaviorFSM()
+    kw = dict(lead_gap=20.0, lead_v=4.0, left=LaneOption(-3.5))
+    for k in range(40):                     # slow lead for 4 s; junction 60 m ahead (< 8*(7+25/4) = 106)
+        dr = f.step(Observation(t=0.1 * k, s=0.0, d=0.0, v=8.0, v_des=8.0, own=LaneOption(0.0),
+                                junction_stop_s=60.0, **kw))
+    assert dr.state == State.FOLLOW
+    f2 = BehaviorFSM()
+    for k in range(40):                     # same, junction 200 m ahead: pass
+        dr = f2.step(Observation(t=0.1 * k, s=0.0, d=0.0, v=8.0, v_des=8.0, own=LaneOption(0.0),
+                                 junction_stop_s=200.0, **kw))
+    assert dr.state == State.CHANGE_LEFT
+
+
+def test_return_deferred_near_junction_unless_urgent():
+    base = dict(d=-3.5, own=LaneOption(-3.5), right=LaneOption(0.0), route_d=0.0)
+    f = BehaviorFSM(); f._lane_t0 = -10.0
+    dr = f.step(Observation(t=0.0, s=0.0, v=8.0, v_des=8.0, junction_stop_s=31.0 + 30.0, **base))
+    assert dr.state == State.CHANGE_RIGHT                    # 61 m > 8*3.5 + 5 = 33 m (and outside range)
+    f = BehaviorFSM(); f._lane_t0 = -10.0
+    dr = f.step(Observation(t=0.0, s=0.0, v=8.0, v_des=8.0, junction_stop_s=45.0, **base))
+    assert dr.state == State.CHANGE_RIGHT                    # 45 > 33: still fine
+    f = BehaviorFSM(); f._lane_t0 = -10.0
+    f.p.junction_range = 10.0                                # keep junction logic out of this test
+    dr = f.step(Observation(t=0.0, s=0.0, v=8.0, v_des=8.0, junction_stop_s=20.0, **base))
+    assert dr.state != State.CHANGE_RIGHT                    # 20 < 33: wait until after the junction
+    f = BehaviorFSM(); f._lane_t0 = -10.0
+    f.p.junction_range = 10.0
+    dr = f.step(Observation(t=0.0, s=0.0, v=8.0, v_des=8.0, junction_stop_s=20.0,
+                            own_lane_end=15.0, **base))
+    assert dr.state == State.CHANGE_RIGHT                    # lane ends: go anyway
 
 
 def test_yield_then_go_after_hold():

@@ -117,6 +117,85 @@ def spawn_lead_car(sim, path, s, speed_kmh):
     return car, tm
 
 
+def spawn_crossing_car(sim, path, s_j, approach, speed_kmh):
+    """A car on a lane that CROSSES our route inside the junction near route s_j (the connection
+    closest to 90 deg). It waits on its hand brake `approach` m before that lane's junction entry
+    until release_crossing_car(); then the Traffic Manager drives it through at speed_kmh, ignoring
+    lights, signs and other vehicles, us included: we must yield."""
+    route = [(sv, np.asarray(path.position(sv)))
+             for sv in np.arange(max(0.0, s_j - 25.0), min(path.length, s_j + 25.0), 0.5)]
+    jwp = None
+    for sv, q in sorted(route, key=lambda r: abs(r[0] - s_j)):
+        w = sim.map.get_waypoint(carla.Location(x=float(q[0]), y=float(q[1]), z=0.0), project_to_road=True)
+        if w.is_junction:
+            jwp = w
+            break
+    if jwp is None:
+        raise SystemExit(f"no junction within 25 m of route s={s_j}")
+    best = None
+    for entry, exit_ in jwp.get_junction().get_waypoints(carla.LaneType.Driving):
+        pts, w = [], entry
+        for _ in range(300):
+            pts.append(w)
+            if w.transform.location.distance(exit_.transform.location) < 1.0:
+                break
+            nxt = w.next(0.5)
+            if not nxt:
+                break
+            w = nxt[0]
+        hit = None
+        for k, w in enumerate(pts):
+            loc = w.transform.location
+            dmin, s_hit = min((math.hypot(loc.x - q[0], loc.y - q[1]), sv) for sv, q in route)
+            if dmin < 1.0:
+                hit = (k, s_hit, w)
+                break
+        if hit is None:
+            continue
+        k, s_hit, w = hit
+        ang = abs((math.radians(w.transform.rotation.yaw) - path.heading(s_hit) + math.pi) % (2 * math.pi) - math.pi)
+        if 0.785 < ang < math.pi - 0.785:
+            score = abs(ang - math.pi / 2)
+            if best is None or score < best[0]:
+                best = (score, entry, pts, 0.5 * k, s_hit, ang)
+    if best is None:
+        raise SystemExit(f"no lane crosses our route in the junction near s={s_j}")
+    _, entry, pts, l_c, s_c, ang = best
+    back = entry.previous(approach)
+    start = back[0] if back else entry
+    tf = start.transform
+    tf.location.z += 0.3
+    car = sim.world.try_spawn_actor(sim.world.get_blueprint_library().find("vehicle.tesla.model3"), tf)
+    if car is None:
+        raise SystemExit("could not spawn the crossing car (spot occupied?)")
+    car.apply_control(carla.VehicleControl(hand_brake=True, brake=1.0))
+    locs, w = [p_.transform.location for p_ in pts[::4]], pts[-1]
+    for _ in range(20):                                  # 40 m past the junction exit
+        nxt = w.next(2.0)
+        if not nxt:
+            break
+        w = nxt[0]
+        locs.append(w.transform.location)
+    print(f"crossing car: conflict at route s={s_c:.1f}, {approach + l_c:.0f} m from it, "
+          f"crossing angle {math.degrees(ang):.0f} deg")
+    return dict(car=car, released=False, s_conflict=s_c, dist=approach + l_c, speed=speed_kmh, locs=locs)
+
+
+def release_crossing_car(sim, cr):
+    tm = sim.client.get_trafficmanager()
+    tm.set_synchronous_mode(True)
+    car = cr["car"]
+    car.apply_control(carla.VehicleControl(hand_brake=False))
+    car.set_autopilot(True, tm.get_port())
+    tm.set_desired_speed(car, float(cr["speed"]))
+    tm.ignore_lights_percentage(car, 100.0)
+    tm.ignore_signs_percentage(car, 100.0)
+    tm.ignore_vehicles_percentage(car, 100.0)
+    tm.auto_lane_change(car, False)
+    tm.set_path(car, cr["locs"])
+    cr["released"] = True
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
@@ -175,6 +254,7 @@ def main():
         # ---- other road users (Step 6) ----
         extras = []                      # actors we spawn here and must destroy before leaving
         autopilots = []                  # (actor, traffic manager) to switch off before destroying
+        crossing = None
         if sc.obstacle == "parked":
             extras.append(spawn_parked_car(sim, path, sc.obstacle_s, sc.obstacle_d))
             print(f"parked car at s={sc.obstacle_s} d={sc.obstacle_d:+.1f}")
@@ -183,8 +263,17 @@ def main():
             extras.append(lead)
             autopilots.append((lead, lead_tm))
             print(f"lead car at s={sc.lead_s} driving the route at {sc.lead_speed_kmh} km/h")
+        elif sc.obstacle == "crossing":
+            import os as _os
+            c_s = float(_os.environ.get("CROSS_S", 260.0))
+            c_v = float(_os.environ.get("CROSS_SPEED", 25.0))
+            crossing = spawn_crossing_car(sim, path, c_s, 35.0, c_v)
+            # release so both reach the conflict point together (us at the 5 m/s junction approach)
+            crossing["release_s"] = (crossing["s_conflict"] - crossing["dist"] * 5.0 / (c_v / 3.6)
+                                     + float(_os.environ.get("CROSS_LEAD", -15.0))   # TM needs ~2 s to get going)
+            extras.append(crossing["car"])
         elif sc.obstacle != "none":
-            raise SystemExit(f"scenario.obstacle must be none, parked or lead, got {sc.obstacle!r}")
+            raise SystemExit(f"scenario.obstacle must be none, parked, lead or crossing, got {sc.obstacle!r}")
         bb = ego.bounding_box
         cp = CollisionParams()
         cp.ego_length, cp.ego_width = 2.0 * bb.extent.x, 2.0 * bb.extent.y
@@ -231,6 +320,18 @@ def main():
                 fc = path.to_frenet(cx, cy, s_center - 5.0, s_center + 20.0)  # scoring
                 s_center = fc.s
                 herr = wrap_angle(yaw - path.heading(fc.s))
+                if crossing is not None and not crossing["released"] and fc.s >= crossing["release_s"]:
+                    release_crossing_car(sim, crossing)
+                    print(f"crossing car released at ego s={fc.s:.1f}")
+                if (crossing is not None and crossing["released"] and fc.s < crossing["s_conflict"] + 5.0
+                        and __import__("os").environ.get("CROSS_DEBUG")):
+                    crossing.setdefault("k", 0)
+                    crossing["k"] += 1
+                    if crossing["k"] % 20 == 1:          # once a second at 20 Hz
+                        cl, cv = crossing["car"].get_location(), crossing["car"].get_velocity()
+                        cp_ = path.position(crossing["s_conflict"])
+                        print(f"   ego s={fc.s:6.1f} | crossing car v={math.hypot(cv.x, cv.y):4.1f} m/s, "
+                              f"{math.hypot(cl.x - cp_[0], cl.y - cp_[1]):5.1f} m from the conflict point")
 
                 if ctrl in ("stanley", "mpc"):
                     if ctrl == "stanley":

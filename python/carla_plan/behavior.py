@@ -90,6 +90,9 @@ class BehaviorParams:
     critical_gap: float = 4.5        # s   accept the junction if no conflict sooner than this
     accept_hold: float = 0.5         # s   from Yield, the gap must stay acceptable this long
     commit_margin: float = 2.0       # m   commit when within v^2/(2 b_comfort) + this of the line
+    change_time: float = 3.5         # s   } a pass needs v*(2*change_time + pass_gain/dv) of road
+    pass_gain: float = 25.0          # m   } before the next junction's stop line; a return needs
+    return_margin: float = 5.0       # m   } v*change_time + return_margin (unless urgent)
 
 
 @dataclass
@@ -179,7 +182,10 @@ class BehaviorFSM:
         blocked = o.blocker_gap < p.blocker_range
         impatient = slow and o.t - self._slow_since >= p.overtake_patience - 1e-9
         settled = o.t - self._lane_t0 >= p.min_lane_time - 1e-9
-        if (blocked or impatient) and settled:
+        to_junction = o.junction_stop_s - o.s
+        dv = max(0.5, o.v - (0.0 if blocked else o.lead_v))
+        room_to_pass = to_junction > o.v * (2.0 * p.change_time + p.pass_gain / dv)
+        if (blocked or impatient) and settled and room_to_pass:
             why = "pass stopped obstacle" if blocked else f"pass slow lead ({o.lead_v:.1f} m/s)"
             for side, opt in ((State.CHANGE_LEFT, o.left), (State.CHANGE_RIGHT, o.right)):
                 if opt is not None and gap_ok(opt.gap, o.v, p)[0]:
@@ -190,7 +196,8 @@ class BehaviorFSM:
 
         # 4. back to the route's lane when we are off it
         urgent = o.own_lane_end < p.lane_end_urgent
-        if (settled or urgent) and abs(o.own.d_center - o.route_d) > p.same_lane_tol:
+        room_to_return = urgent or to_junction > o.v * p.change_time + p.return_margin
+        if (settled or urgent) and room_to_return and abs(o.own.d_center - o.route_d) > p.same_lane_tol:
             side, opt = ((State.CHANGE_LEFT, o.left) if o.route_d < o.own.d_center
                          else (State.CHANGE_RIGHT, o.right))
             if opt is not None and abs(opt.d_center - o.route_d) < p.same_lane_tol \
@@ -223,7 +230,8 @@ class BehaviorFSM:
             self._inside = True
             self._go(o.t, State.JUNCTION_CROSS, "already in junction")
             return Directive(self.state, own, [own], b_stop, "crossing")
-        if abs(own - o.route_d) > p.same_lane_tol:    # off the route's lane: get back first
+        if abs(own - o.route_d) > p.same_lane_tol and o.own_lane_end < p.lane_end_urgent:
+            # our lane ends before the junction: get back to the route's lane first
             self._ok_since = None
             return None
         dist = o.junction_stop_s - o.s
