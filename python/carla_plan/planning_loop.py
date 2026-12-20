@@ -6,7 +6,11 @@ chosen trajectory becomes a short local ReferencePath for the MPC; its speeds fe
 The planning reference point is the REAR axle, the same point the MPC tracks.
 
 Two speed profiles: `cruise_profile` (curvature + accel limits, no stop at the end) sets the
-planner's desired speed; the goal is handled by the planner's stopping maneuvers (s_stop)."""
+planner's desired speed; the goal is handled by the planner's stopping maneuvers (s_stop).
+
+Step 6: obstacle predictions passed to step() are checked by the planner. If nothing can get past
+an obstacle in our path, the planner stops block_gap behind it; if nothing at all is feasible, the
+car brakes (emergency)."""
 from __future__ import annotations
 
 import time
@@ -14,8 +18,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from ._core import (CostWeights, FeasibilityLimits, FrenetPlanner, FrenetState, LatticeParams,
-                    ReferencePath, cartesian_to_frenet_state, plan)
+from ._core import (CollisionParams, CostWeights, FeasibilityLimits, FrenetPlanner, FrenetState,
+                    LatticeParams, ReferencePath, cartesian_to_frenet_state, plan)
 from .routing import desired_speed
 
 T_, S_, D_, X_, Y_, YAW_, KAPPA_, V_, A_ = range(9)  # columns of Trajectory.as_array()
@@ -49,17 +53,20 @@ class TrackerConfig:
     local_step: float = 0.5        # m between local-path points (by arc length, not time)
     min_local_length: float = 10.0 # m: local path reaches at least this far ahead (even when stopping)
     stop_margin: float = 1.0       # m: stop this far before the end of the route
+    block_gap: float = 2.0         # m left between our front bumper and an obstacle we stop for
 
 
 class PlannerTracker:
     def __init__(self, route_path, cruise_profile, mpc, pid, lattice=None, limits=None,
-                 weights=None, cfg=None):
+                 weights=None, cfg=None, collision=None):
         self.path, self.prof, self.mpc, self.pid = route_path, cruise_profile, mpc, pid
         self.lattice = lattice or LatticeParams()
         self.planner = FrenetPlanner(self.lattice)
         self.limits = limits or FeasibilityLimits()
         self.weights = weights or CostWeights()
         self.cfg = cfg or TrackerConfig()
+        self.collision = collision or CollisionParams()
+        self.predictions = []     # obstacle predictions for the current tick (Step 6)
         self.traj = None          # chosen Trajectory
         self.arr = None           # its N x 9 array
         self.t_plan = 0.0         # sim time the plan started
@@ -68,12 +75,24 @@ class PlannerTracker:
         self.s_route = 0.0        # rear-axle s on the route (projection window centre)
         self.tick = 0
         self.s_stop = route_path.length - self.cfg.stop_margin
-        self.holding = False      # reached the stop line: stop replanning, hold the brake
-        self.stats = dict(replans=0, from_plan=0, from_measured=0, failed=0, plan_ms=[])
+        self.holding = False      # reached the goal stop line: stop replanning, hold the brake
+        self.plan_s_stop = self.s_stop  # stop line the current plan was made for (goal or obstacle)
+        self.emergency = False    # no feasible plan at all this cycle: brake to a stop
+        self.stats = dict(replans=0, from_plan=0, from_measured=0, failed=0, plan_ms=[],
+                          obstacle_stops=0, emergency_ticks=0,
+                          fail_at=[],
+                          plan_clearance=[])  # chosen plan's min clearance to obstacles, per replan
 
     # ---------------------------------------------------------------- planning
     def _replan(self, t: float, meas: FrenetState) -> None:
         c = self.cfg
+        # A measured start must itself be plannable: every candidate begins with the start
+        # acceleration, so a reading outside [a_min, a_max] (gear shift, hard braking, sensor
+        # jolt) makes ALL of them fail the accel check at their first point. Clamp it inside.
+        lim = self.limits
+        meas = FrenetState(s=meas.s, s_d=meas.s_d,
+                           s_dd=min(max(meas.s_dd, 0.9 * lim.a_min), 0.9 * lim.a_max),
+                           d=meas.d, d_d=meas.d_d, d_dd=min(max(meas.d_dd, -2.0), 2.0))
         start, source = meas, "measured"
         if self.traj is not None:
             p = state_on_trajectory(self.traj, t - self.t_plan)
@@ -81,32 +100,71 @@ class PlannerTracker:
                     and abs(p.s_d - meas.s_d) < c.max_v_drift):
                 start, source = p, "plan"
 
-        def run(st):
+        def run(st, s_stop):
             # look ahead as far as the SHORTEST maneuver covers: far enough to slow for a corner
             # in time, without crawling toward one that is still a full horizon away
             v_des = desired_speed(self.prof, st.s, st.s_d, min(self.lattice.durations))
             t0 = time.perf_counter()
             r = plan(self.planner, self.path, st, v_des, c.d_ref, self.limits, self.weights,
-                     self.s_stop)
+                     s_stop, self.predictions, self.collision)
             self.stats["plan_ms"].append((time.perf_counter() - t0) * 1e3)
             return r
 
-        res = run(start)
-        if res.best < 0 and source == "plan":  # plan-based start infeasible: retry from reality
-            start, source = meas, "measured"
-            res = run(start)
+        # 1) normal plan (goal stop line). 2) if nothing is feasible and something blocks our
+        # path, a stop line just behind it. Each from the previous plan first, then from reality.
+        s_block = self._blocking_stop(meas.s)
+        stops = [self.s_stop] + ([min(self.s_stop, s_block)] if s_block < self.s_stop else [])
+        starts = [(start, source)] + ([(meas, "measured")] if source == "plan" else [])
+        res = None
+        for st, src in starts:
+            for s_stop in stops:
+                res = run(st, s_stop)
+                if res.best >= 0:
+                    start, source, used_stop = st, src, s_stop
+                    break
+            if res.best >= 0:
+                break
         self.stats["replans"] += 1
         if res.best < 0:
-            self.stats["failed"] += 1      # keep following the previous plan
+            self.stats["failed"] += 1
+            # with obstacles around, an unplannable moment means brake; on an empty road the
+            # previous plan is still safe to follow, so keep it (the 5.5 behaviour)
+            self.emergency = bool(self.predictions) or self.traj is None
+            why = {}
+            for ev in res.evals:
+                k = str(ev.reason).split(".")[-1]
+                why[k] = why.get(k, 0) + 1
+            self.stats["fail_at"].append(dict(t=round(t, 2), s=round(meas.s, 1), v=round(meas.s_d, 2),
+                                              d=round(meas.d, 2), d_d=round(meas.d_d, 2), why=why))
             return
+        self.emergency = False
+        if used_stop < self.s_stop:
+            self.stats["obstacle_stops"] += 1
+        self.plan_s_stop = used_stop
         self.stats["from_" + source] += 1
 
+        if self.predictions:
+            self.stats["plan_clearance"].append(res.evals[res.best].min_clearance)
         traj = res.best_trajectory()
         arr = traj.as_array()
         local = self._local_path(arr)
         self.traj, self.arr, self.t_plan = traj, arr, t
         if local is not None:
             self.local_path, self.s_local = local
+
+    def _blocking_stop(self, s_now: float) -> float:
+        """Route s where the rear axle must stop to stay block_gap behind the nearest obstacle that
+        sits in our path right now (inf if none). Used only when no plan can get past."""
+        cp, best = self.collision, float("inf")
+        half_lane = cp.ego_width / 2.0 + cp.safety_margin
+        for pr in self.predictions:
+            q = pr.poses[0]
+            f = self.path.to_frenet(q.x, q.y, s_now - 10.0, s_now + 80.0)
+            if f.s <= s_now or abs(f.d) > pr.width / 2.0 + half_lane:
+                continue
+            s_stop = f.s - pr.length / 2.0 - (cp.rear_to_center + cp.ego_length / 2.0) - self.cfg.block_gap
+            best = min(best, s_stop)
+        return best
 
     def _local_path(self, arr):
         """ReferencePath for the MPC: the ROUTE shifted sideways by the plan's d(s), sampled every
@@ -129,11 +187,14 @@ class PlannerTracker:
             return None
 
     # ---------------------------------------------------------------- control
-    def step(self, t, rear_x, rear_y, yaw, v, a, dt):
+    def step(self, t, rear_x, rear_y, yaw, v, a, dt, predictions=None):
+        """predictions: obstacle Predictions made NOW (t = 0 of their grid = this tick)."""
+        self.predictions = predictions or []
         meas = cartesian_to_frenet_state(self.path, rear_x, rear_y, yaw, v, a,
                                          self.s_route - 5.0, self.s_route + 20.0)
         self.s_route = meas.s
-        if meas.s >= self.s_stop - 0.5 and self.traj is not None and self.traj.stopping:
+        if (meas.s >= self.s_stop - 0.5 and self.traj is not None and self.traj.stopping
+                and self.plan_s_stop >= self.s_stop):
             self.holding = True
         if not self.holding and (self.traj is None or self.tick % self.cfg.replan_every == 0):
             self._replan(t, meas)
@@ -151,6 +212,9 @@ class PlannerTracker:
         # longitudinal: slowest planned speed over the next speed_preview_s of the plan
         if self.holding:
             v_ref, a_ref = 0.0, 0.0
+        elif self.emergency:
+            v_ref, a_ref = 0.0, self.limits.a_min   # full planned braking
+            self.stats["emergency_ticks"] += 1
         elif self.arr is not None:
             tr = t - self.t_plan
             times = np.linspace(tr, tr + self.cfg.speed_preview_s, 6)
@@ -165,5 +229,6 @@ class PlannerTracker:
         info = dict(v_ref=v_ref, ey=out.ey, solved=out.solved, solve_ms=out.solve_ms,
                     s_route=meas.s, d_route=meas.d, done=stopped_at_goal,
                     d_target=self.traj.d_target if self.traj is not None else float("nan"),
-                    stopping=bool(self.traj.stopping) if self.traj is not None else False)
+                    stopping=bool(self.traj.stopping) if self.traj is not None else False,
+                    emergency=self.emergency, obstacle_stop=self.plan_s_stop < self.s_stop)
         return out.steer, max(u, 0.0), max(-u, 0.0), info

@@ -3,7 +3,9 @@ Frenet d vs the smoothed path, steady driving only, s in [5 m, L - 5 m]):
   stanley      front-axle Stanley + PID on our speed profile
   mpc          rear-axle lateral MPC (OSQP) + the same PID and speed profile
   planner      Frenet lattice planner at 10 Hz; MPC + PID track the chosen trajectory
-  basic_agent  CARLA's BasicAgent baseline"""
+  basic_agent  CARLA's BasicAgent baseline
+Optional test obstacle (scenario.obstacle=parked): a parked car at route s = scenario.obstacle_s,
+offset scenario.obstacle_d (+ = right). The planner sees every vehicle/walker via ground truth."""
 import argparse
 import csv
 import math
@@ -12,8 +14,11 @@ import carla
 import numpy as np
 from agents.navigation.basic_agent import BasicAgent
 
-from carla_plan import (LongitudinalPid, MpcController, MpcParams, PidGains, SpeedLimits,
-                        SpeedProfile, StanleyController, StanleyGains, VehicleParams, wrap_angle)
+from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, MotionModel,
+                        MpcController, MpcParams, PidGains, PredictionParams, SpeedLimits,
+                        SpeedProfile, StanleyController, StanleyGains, VehicleParams, predict_all,
+                        wrap_angle)
+from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
 from carla_plan.planning_loop import PlannerTracker
 from carla_plan.routing import plan_reference, plan_speed
@@ -74,6 +79,20 @@ def draw_plan(world, arr, life_time):
                                color=carla.Color(255, 120, 0), life_time=life_time)
 
 
+def spawn_parked_car(sim, path, s, d):
+    """A parked car (hand brake on) centred at route (s, d), facing along the route."""
+    p = path.position(s) if d == 0.0 else path.to_cartesian(s, d)
+    wp = sim.map.get_waypoint(carla.Location(x=float(p[0]), y=float(p[1]), z=0.0), project_to_road=True)
+    tf = carla.Transform(carla.Location(x=float(p[0]), y=float(p[1]), z=wp.transform.location.z + 0.3),
+                         carla.Rotation(yaw=math.degrees(path.heading(s))))
+    bp = sim.world.get_blueprint_library().find("vehicle.tesla.model3")
+    car = sim.world.try_spawn_actor(bp, tf)
+    if car is None:
+        raise SystemExit(f"could not spawn the parked car at s={s}, d={d} (spot occupied?)")
+    car.apply_control(carla.VehicleControl(hand_brake=True))
+    return car
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
@@ -84,7 +103,8 @@ def main():
     ctrl = c.controller
     if ctrl not in CONTROLLERS:
         raise SystemExit(f"control.controller must be one of {CONTROLLERS}, got {ctrl!r}")
-    cfg.run.name = f"{cfg.run.name}_{ctrl}"
+    sc = cfg.scenario
+    cfg.run.name = f"{cfg.run.name}_{ctrl}" + ("" if sc.obstacle == "none" else f"_{sc.obstacle}")
     log = RunLogger(cfg)
     print("run dir:", log.dir)
     dt = cfg.world.fixed_delta_seconds
@@ -121,18 +141,43 @@ def main():
                 v_max = cfg.route.target_speed_kmh / 3.6
                 cruise = SpeedProfile(path, SpeedLimits(v_max, c.a_lat_max, c.a_accel, c.a_decel),
                                       CREEP_SPEED, v_max)
-                tracker = PlannerTracker(path, cruise, mpc, pid)
+                tracker = PlannerTracker(path, cruise, mpc, pid, limits=FeasibilityLimits())
                 print(f"planner: stop line at s = {tracker.s_stop:.1f} m (rear axle)")
         else:
             agent = BasicAgent(ego, target_speed=cfg.route.target_speed_kmh,
                                opt_dict={"ignore_traffic_lights": True, "ignore_stop_signs": True})
             agent.set_global_plan(route, stop_waypoint_creation=True, clean_queue=True)
 
+        # ---- other road users (Step 6) ----
+        extras = []                      # actors we spawn here and must destroy before leaving
+        if sc.obstacle == "parked":
+            extras.append(spawn_parked_car(sim, path, sc.obstacle_s, sc.obstacle_d))
+            print(f"parked car at s={sc.obstacle_s} d={sc.obstacle_d:+.1f}")
+        elif sc.obstacle != "none":
+            raise SystemExit(f"scenario.obstacle must be none or parked, got {sc.obstacle!r}")
+        bb = ego.bounding_box
+        cp = CollisionParams()
+        cp.ego_length, cp.ego_width = 2.0 * bb.extent.x, 2.0 * bb.extent.y
+        cp.rear_to_center = bb.location.x - geo["rear_offset"]
+        obs_tracker = ObstacleTracker(sim.world, ego.id, max_range=cfg.planner.obstacle_range)
+        pp = PredictionParams()
+        pp.model = MotionModel.CTRV if cfg.planner.prediction == "ctrv" else MotionModel.CONSTANT_VELOCITY
+        collisions = []
+        col_sensor = sim.world.spawn_actor(sim.world.get_blueprint_library().find("sensor.other.collision"),
+                                           carla.Transform(), attach_to=ego)
+        col_sensor.listen(lambda e: collisions.append((e.frame, e.other_actor.type_id)))
+        extras.append(col_sensor)
+        if ctrl == "planner":
+            tracker.collision = cp
+            tracker.limits.d_min, tracker.limits.d_max = cfg.planner.d_min, cfg.planner.d_max
+        sim.tick()                       # let the parked car settle before driving
+
         if cfg.run.record:
             sim.client.start_recorder(f"{log.run_id}.log")
 
         s_ctrl, s_center, reached, tick = 0.0, 0.0, False, 0
         lat, herr_abs, alat, speeds, s_hist, solve_ms, unsolved = [], [], [], [], [], [], 0
+        clearances = []
         try:
             for tick in range(cfg.run.max_ticks):
                 tf = ego.get_transform()
@@ -141,6 +186,11 @@ def main():
                 yaw = math.radians(tf.rotation.yaw)
                 cx, cy = tf.location.x, tf.location.y
                 cyaw, syaw = math.cos(yaw), math.sin(yaw)
+
+                rx, ry = cx + geo["rear_offset"] * cyaw, cy + geo["rear_offset"] * syaw
+                obstacles = obs_tracker.update(tick * dt, cx, cy)
+                if obstacles:
+                    clearances.append(min_clearance(cp, rx, ry, yaw, obstacles))
 
                 fc = path.to_frenet(cx, cy, s_center - 5.0, s_center + 20.0)  # scoring
                 s_center = fc.s
@@ -153,7 +203,6 @@ def main():
                         s_ctrl, cte_ctrl, steer = out.s, out.cte, out.steer
                         s_front = s_ctrl
                     else:
-                        rx, ry = cx + geo["rear_offset"] * cyaw, cy + geo["rear_offset"] * syaw
                         out = mpc.compute(path, prof, rx, ry, yaw, v, s_ctrl - 5.0, s_ctrl + 20.0)
                         s_ctrl, cte_ctrl, steer = out.s, out.ey, out.steer
                         s_front = s_ctrl + geo["wheelbase"]
@@ -165,11 +214,12 @@ def main():
                     control = carla.VehicleControl(throttle=max(u, 0.0), brake=max(-u, 0.0), steer=steer)
                     done = v_ref < 0.05 and v < 0.2  # plan says stop here, and we have stopped
                 elif ctrl == "planner":
-                    rx, ry = cx + geo["rear_offset"] * cyaw, cy + geo["rear_offset"] * syaw
                     acc = ego.get_acceleration()
                     a_long = acc.x * cyaw + acc.y * syaw
                     replans_before = tracker.stats["replans"]
-                    steer, throttle, brake, info = tracker.step(tick * dt, rx, ry, yaw, v, a_long, dt)
+                    preds = predict_all(obstacles, pp) if obstacles else []
+                    steer, throttle, brake, info = tracker.step(tick * dt, rx, ry, yaw, v, a_long, dt,
+                                                                preds)
                     if tracker.stats["replans"] > replans_before and tracker.arr is not None \
                             and tick % 10 == 0:
                         draw_plan(sim.world, tracker.arr, life_time=0.5)
@@ -202,6 +252,10 @@ def main():
         finally:
             if cfg.run.record:
                 sim.client.stop_recorder()
+            col_sensor.stop()
+            for a in reversed(extras):
+                a.destroy()
+            sim.tick()
 
     s_arr = np.array(s_hist)
     scored = (s_arr > SCORE_MARGIN_M) & (s_arr < path.length - SCORE_MARGIN_M)
@@ -224,6 +278,10 @@ def main():
         mean_solve_ms=round(float(np.mean(solve_ms)), 3) if solve_ms else None,
         max_solve_ms=round(float(np.max(solve_ms)), 3) if solve_ms else None,
         unsolved_ticks=unsolved if ctrl in ("mpc", "planner") else None,
+        obstacle=sc.obstacle,
+        collisions=len(collisions),
+        collided_with=sorted({c[1] for c in collisions}) or None,
+        min_clearance_m=round(float(min(clearances)), 3) if clearances else None,
         vehicle=geo,
     )
     if ctrl == "planner":
@@ -232,8 +290,10 @@ def main():
             replans=st["replans"], replans_from_plan=st["from_plan"],
             replans_from_measured=st["from_measured"], replans_failed=st["failed"],
             mean_plan_ms=round(float(np.mean(st["plan_ms"])), 3) if st["plan_ms"] else None,
+            obstacle_stop_replans=st["obstacle_stops"], emergency_ticks=st["emergency_ticks"],
             max_plan_ms=round(float(np.max(st["plan_ms"])), 3) if st["plan_ms"] else None,
-            final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2))
+            final_s_rear=round(tracker.s_route, 2), stop_line_s=round(tracker.s_stop, 2),
+            fail_at=st["fail_at"] or None)
     log.close(summary)
     for k, val in summary.items():
         if k != "vehicle" and val is not None:

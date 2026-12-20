@@ -48,3 +48,14 @@ control:
   mpc_r_rate: 20.0            # steer change between steps
   mpc_max_steer_rate: 1.0     # rad/s road-wheel angle (hard limit)
   mpc_understeer_gain: 0.0112   # rad/(m/s^2), fit by scripts/fit_understeer.py on Town03 run
+
+planner:
+  d_min: -1.5           # m, lateral corridor around the route (no lane awareness until Step 7)
+  d_max: 1.5
+  obstacle_range: 60.0  # m, actors farther than this are ignored
+  prediction: ctrv      # ctrv | cv
+
+scenario:
+  obstacle: none        # none | parked
+  obstacle_s: 180.0     # m along the route (s 160-260 is the long straight)
+  obstacle_d: 1.9       # m, + = right (toward the curb); 1.9 leaves ~0.85 m of the car in our lane
