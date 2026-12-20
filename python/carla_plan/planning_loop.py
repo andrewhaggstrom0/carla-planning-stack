@@ -120,11 +120,14 @@ class PlannerTracker:
             # follows it, and the overshoot grows (seen in CARLA: 25 deg heading, 2 m past the lane
             # on the return from an overtake). The controller fixes heading errors; the plan stays
             # the intended motion.
-            meas = FrenetState(s=meas.s, s_d=meas.s_d, s_dd=meas.s_dd,
-                               d=meas.d, d_d=p.d_d, d_dd=p.d_dd)
             lat_ok = abs(p.d - meas.d) < c.max_d_drift
+            d_d, d_dd = p.d_d, p.d_dd
             if not lat_ok:
+                # The car is at a different point of the maneuver than the clock says (CARLA runs
+                # ~0.75 m ahead of a lane change). Take the rates where the plan reaches the car's d.
                 self.stats["lat_resets"] += 1
+                d_d, d_dd = self._retimed_lateral_rates(meas.d, t - self.t_plan)
+            meas = FrenetState(s=meas.s, s_d=meas.s_d, s_dd=meas.s_dd, d=meas.d, d_d=d_d, d_dd=d_dd)
             lon_ok = abs(p.s - meas.s) < c.max_s_drift and abs(p.s_d - meas.s_d) < c.max_v_drift
             if lat_ok or lon_ok:
                 start = FrenetState(s=p.s if lon_ok else meas.s, s_d=p.s_d if lon_ok else meas.s_d,
@@ -299,6 +302,53 @@ class PlannerTracker:
             return None
 
     # ---------------------------------------------------------------- control
+    def _retimed_lateral_rates(self, d_car, tau):
+        """Lateral rate/accel of the current plan at the moment it passes d_car (the crossing nearest
+        to plan time tau). Car beyond the plan's final d -> rest; before its start -> start rates."""
+        arr = np.asarray(self.traj.as_array())
+        tt, dd = arr[:, 0] - arr[0, 0], arr[:, 2]
+        v = np.gradient(dd, tt)
+        acc = np.gradient(v, tt)
+        x = np.flatnonzero(np.diff(np.sign(dd - d_car)) != 0)      # samples where d crosses d_car
+        if len(x):
+            k = x[np.argmin(np.abs(tt[x] - tau))]
+            w = (d_car - dd[k]) / (dd[k + 1] - dd[k]) if dd[k + 1] != dd[k] else 0.0
+            return float(v[k] + w * (v[k + 1] - v[k])), float(acc[k] + w * (acc[k + 1] - acc[k]))
+        direction = np.sign(dd[-1] - dd[0])
+        if direction == 0 or (d_car - dd[-1]) * direction > 0:    # flat plan, or car past its end
+            return 0.0, 0.0
+        return float(v[0]), float(acc[0])
+
+    def _log_plan(self, t, info):
+        """Record the plan's d and d_dot at the car's s (for trace.py). Saved as plan_trace.csv
+        in the newest run directory created after this tracker started; offline scripts save nothing."""
+        if not hasattr(self, "plan_log"):
+            import atexit, time
+            self.plan_log, self._log_t0 = [], time.time()
+            atexit.register(self._save_plan_log)
+        nan = float("nan")
+        traj = getattr(self, "traj", None)
+        s_car = info.get("s_route", nan)
+        dp = ddp = dpt = s0 = nan
+        if traj is not None:
+            arr = np.asarray(traj.as_array())            # t, s, d, x, y, yaw, kappa, v, a
+            s0 = float(arr[0, 1])
+            dp = float(np.interp(s_car, arr[:, 1], arr[:, 2]))    # plan d at the car's s (clamped)
+            ddp = float(np.interp(s_car, arr[:, 1], np.gradient(arr[:, 2], arr[:, 0])))
+            dpt = float(np.interp(t - self.t_plan, arr[:, 0], arr[:, 2]))  # plan d now (by time)
+        self.plan_log.append((t, s_car, info.get("d_route", nan), dp, ddp, dpt, s0, info.get("ey", nan)))
+
+    def _save_plan_log(self):
+        from pathlib import Path
+        runs = [r for r in Path("runs").glob("*_route_planner*")
+                if r.is_dir() and r.stat().st_mtime >= self._log_t0 - 1]
+        if not runs or not self.plan_log:
+            return
+        out = max(runs, key=lambda r: r.stat().st_mtime) / "plan_trace.csv"
+        np.savetxt(out, np.array(self.plan_log), delimiter=",", fmt="%.4f",
+                   header="t,s,d,d_plan,d_d_plan,d_plan_t,plan_s0,ey", comments="")
+        print(f"plan trace -> {out}")
+
     def step(self, t, rear_x, rear_y, yaw, v, a, dt, predictions=None):
         """predictions: obstacle Predictions made NOW (t = 0 of their grid = this tick)."""
         self.predictions = predictions or []
@@ -343,4 +393,5 @@ class PlannerTracker:
                     d_target=self.traj.d_target if self.traj is not None else float("nan"),
                     stopping=bool(self.traj.stopping) if self.traj is not None else False,
                     emergency=self.emergency, obstacle_stop=self.plan_s_stop < self.s_stop)
+        self._log_plan(t, info)
         return out.steer, max(u, 0.0), max(-u, 0.0), info
