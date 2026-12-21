@@ -40,6 +40,7 @@ SUITES = {
         "junction_r": ("town03_junction.xml", {}, 0),
         "junction_l": ("town03_junction.xml", {"direction": "left"}, 0),
     },
+    "town04": {"town04_route": ("town04_route.xml", {}, 0), "town04_d20": ("town04_route.xml", {}, 20)},
 }
 
 

@@ -268,10 +268,15 @@ def main():
             import os as _os
             c_s = float(_os.environ.get("CROSS_S", 260.0))
             c_v = float(_os.environ.get("CROSS_SPEED", 25.0))
-            crossing = spawn_crossing_car(sim, path, c_s, 35.0, c_v)
+            crossing = spawn_crossing_car(sim, path, c_s, float(_os.environ.get("CROSS_APPROACH", 25.0)), c_v)
             # release so both reach the conflict point together (us at the 5 m/s junction approach)
             crossing["release_s"] = (crossing["s_conflict"] - crossing["dist"] * 5.0 / (c_v / 3.6)
                                      + float(_os.environ.get("CROSS_LEAD", -15.0)))   # TM needs ~2 s to get going
+            # "slow" (default): release when we drop below CROSS_V within 35 m of the conflict point, i.e.
+            # while stopping at the stop sign: it then arrives ~3 s after our full stop ends -> we must yield.
+            # "pos": the old position trigger (release_s), from before stop signs were obeyed.
+            crossing["release_mode"] = _os.environ.get("CROSS_RELEASE", "slow")
+            crossing["release_v"] = float(_os.environ.get("CROSS_V", 3.0))
             extras.append(crossing["car"])
         elif sc.obstacle != "none":
             raise SystemExit(f"scenario.obstacle must be none, parked, lead or crossing, got {sc.obstacle!r}")
@@ -323,7 +328,10 @@ def main():
                 fc = path.to_frenet(cx, cy, s_center - 5.0, s_center + 20.0)  # scoring
                 s_center = fc.s
                 herr = wrap_angle(yaw - path.heading(fc.s))
-                if crossing is not None and not crossing["released"] and fc.s >= crossing["release_s"]:
+                if crossing is not None and not crossing["released"] and (
+                        fc.s >= crossing["release_s"] if crossing["release_mode"] == "pos" else
+                        (crossing["s_conflict"] - 35.0 <= fc.s < crossing["s_conflict"]
+                         and v < crossing["release_v"])):
                     release_crossing_car(sim, crossing)
                     print(f"crossing car released at ego s={fc.s:.1f}")
                 if (crossing is not None and crossing["released"] and fc.s < crossing["s_conflict"] + 5.0
