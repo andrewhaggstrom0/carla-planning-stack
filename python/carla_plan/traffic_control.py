@@ -19,12 +19,44 @@ class TrafficControl:
             return (w_route is not None and w_obj is not None and w_route.road_id == w_obj.road_id
                     and w_route.lane_id == w_obj.lane_id)
 
+        def sr_waypoints(tl):
+            """ScenarioRunner's stop lines for a light (RunningRedLightTest.get_traffic_light_waypoints):
+            points across the trigger volume snapped to lanes, each walked forward to the junction entry.
+            Some lights have no usable get_stop_waypoints() for a lane their trigger volume covers."""
+            tf = tl.get_transform()
+            yaw = math.radians(tf.rotation.yaw)
+            c, ext = tf.transform(tl.trigger_volume.location), tl.trigger_volume.extent
+            ini, x = [], -0.9 * ext.x
+            while x < 0.9 * ext.x:
+                w = cmap.get_waypoint(type(c)(x=c.x + x * math.cos(yaw), y=c.y + x * math.sin(yaw), z=c.z))
+                if w is not None and (not ini or (ini[-1].road_id, ini[-1].lane_id) != (w.road_id, w.lane_id)):
+                    ini.append(w)
+                x += 1.0
+            out = []
+            for w in ini:
+                for _ in range(400):
+                    if w.is_junction:
+                        break
+                    nx = w.next(0.5)
+                    if not nx or nx[0].is_junction:
+                        break
+                    w = nx[0]
+                out.append(w)
+            return out
+
         for tl in world.get_actors().filter("traffic.traffic_light*"):
-            for wp in tl.get_stop_waypoints():
+            best = None
+            for wp in list(tl.get_stop_waypoints()) + sr_waypoints(tl):
                 loc = wp.transform.location
                 f = path.to_frenet(loc.x, loc.y, 0.0, L)
-                if 0.0 < f.s < L and abs(f.d) < max_d and same_lane(loc, f.s):
-                    self.lights.append((f.s, tl))
+                if not (0.0 < f.s < L and abs(f.d) < max_d):
+                    continue
+                if math.cos(math.radians(wp.transform.rotation.yaw) - path.heading(f.s)) <= 0.0:
+                    continue                      # a stop line for the opposite direction
+                if same_lane(loc, f.s) or same_lane(loc, max(0.0, f.s - 1.0)):
+                    best = f.s if best is None else min(best, f.s)
+            if best is not None:
+                self.lights.append((best, tl))
         for sg in world.get_actors().filter("traffic.stop*"):
             c = sg.get_transform().transform(sg.trigger_volume.location)
             f = path.to_frenet(c.x, c.y, 0.0, L)
