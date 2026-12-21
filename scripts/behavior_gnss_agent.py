@@ -5,18 +5,20 @@ from agents.navigation.behavior_agent import BehaviorAgent
 from srunner.autoagents.autonomous_agent import AutonomousAgent
 from srunner.scenariomanager.carla_data_provider import CarlaDataProvider
 
-from sr_logger import TickLogger
+from sr_logger import StartDelay, TickLogger
 
 
 class BehaviorGnssAgent(AutonomousAgent):
     def setup(self, path_to_conf_file):
         self._agent, self._hero = None, None
-        self._log = TickLogger("behavior")
+        self._log, self._delay = TickLogger("behavior"), StartDelay()
 
     def sensors(self):
         return [{'type': 'sensor.other.gnss', 'x': 0.0, 'y': 0.0, 'z': 0.0, 'id': 'GNSS'}]
 
     def run_step(self, input_data, timestamp):
+        if self._delay.holding(timestamp):
+            return carla.VehicleControl(brake=1.0)
         if self._agent is None:
             hero = next((a for a in CarlaDataProvider.get_world().get_actors()
                          if a.attributes.get('role_name') == 'hero'), None)

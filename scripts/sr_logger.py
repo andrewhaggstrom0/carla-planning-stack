@@ -4,6 +4,7 @@ comfort. Writes runs/sr_<time>_<tag>/{ticks.csv, summary.json}."""
 import csv
 import json
 import math
+import os
 import time
 from pathlib import Path
 
@@ -15,6 +16,20 @@ import run_route as rr
 
 ROOT = Path(__file__).resolve().parents[1]
 LAT_MARGIN = 0.3   # m beyond both half-widths: counts as "in our path"
+
+
+class StartDelay:
+    """Hold the brake for START_DELAY s of sim time before the agent drives (the same for every agent):
+    shifts when we reach traffic lights, i.e. the light phase we meet."""
+    def __init__(self):
+        self.delay, self.t0 = float(os.environ.get("START_DELAY", "0") or 0.0), None
+
+    def holding(self, timestamp):
+        if self.delay <= 0.0:
+            return False
+        if self.t0 is None:
+            self.t0 = timestamp
+        return timestamp - self.t0 < self.delay
 
 
 class TickLogger:
