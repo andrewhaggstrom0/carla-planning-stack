@@ -1,0 +1,19 @@
+diff --git a/srunner/scenarios/route_scenario.py b/srunner/scenarios/route_scenario.py
+index 97ec565..dd80ad4 100644
+--- a/srunner/scenarios/route_scenario.py
++++ b/srunner/scenarios/route_scenario.py
+@@ -300,7 +300,13 @@ class RouteScenario(BasicScenario):
+         behavior.add_child(scenario_triggerer)  # Tick the ScenarioTriggerer before the scenarios
+ 
+         # Add the Background Activity
+-        behavior.add_child(BackgroundBehavior(self.ego_vehicles[0], self.route, name="BackgroundActivity"))
++        # carla_plan patch: SR_NO_BACKGROUND=1 swaps background traffic for an idle never-ending node, so
++        # only the scenarios' own actors are on the road (deterministic runs; avoids a BackgroundActivity
++        # bug on Town03's complex junctions). The route still ends via RouteCompletionTest.
++        if os.environ.get("SR_NO_BACKGROUND") == "1":
++            behavior.add_child(py_trees.behaviours.Running(name="BackgroundActivity (disabled)"))
++        else:
++            behavior.add_child(BackgroundBehavior(self.ego_vehicles[0], self.route, name="BackgroundActivity"))
+ 
+         behavior.add_children(scenario_behaviors)
+         return behavior
