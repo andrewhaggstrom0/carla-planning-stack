@@ -1,15 +1,15 @@
 <routes>
    <route id="0" town="Town04">
       <waypoints>
-         <position x="4.3" y="-160.1" z="0.0"/>
-         <position x="45.1" y="-170.4" z="0.0"/>
-         <position x="96.6" y="-170.1" z="0.0"/>
-         <position x="147.3" y="-169.8" z="0.0"/>
-         <position x="199.2" y="-169.5" z="0.0"/>
-         <position x="251.5" y="-170.1" z="0.0"/>
-         <position x="258.6" y="-218.4" z="0.0"/>
-         <position x="284.0" y="-246.4" z="0.0"/>
-         <position x="311.4" y="-211.6" z="0.0"/>
+         <position x="391.8" y="-102.0" z="0.0"/>
+         <position x="366.5" y="-68.6" z="0.0"/>
+         <position x="317.8" y="-73.4" z="0.0"/>
+         <position x="314.1" y="-122.6" z="0.0"/>
+         <position x="314.5" y="-173.2" z="0.0"/>
+         <position x="315.0" y="-223.8" z="0.0"/>
+         <position x="286.3" y="-249.9" z="0.0"/>
+         <position x="258.8" y="-277.1" z="0.0"/>
+         <position x="230.2" y="-311.2" z="0.0"/>
       </waypoints>
       <scenarios>
       </scenarios>
