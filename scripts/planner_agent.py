@@ -22,6 +22,7 @@ from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, Mot
 from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
 from carla_plan.lanes import build_lane_map
+from carla_plan.traffic_control import TrafficControl
 from carla_plan.planning_loop import PlannerTracker, inflate_vrus
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -122,6 +123,8 @@ class PlannerAgent(AutonomousAgent):
         else:
             self.tracker.limits.d_min, self.tracker.limits.d_max = cfg.planner.d_min, cfg.planner.d_max
         self.obs = ObstacleTracker(world, hero.id, max_range=cfg.planner.obstacle_range)
+        self.tc = TrafficControl(world, cmap, self.path)
+        print("[PlannerAgent] traffic control:", self.tc.summary())
         self.pp = PredictionParams()
         self.pp.model = MotionModel.CTRV if cfg.planner.prediction == "ctrv" else MotionModel.CONSTANT_VELOCITY
         self.ready = True
@@ -164,6 +167,7 @@ class PlannerAgent(AutonomousAgent):
         if obstacles:
             self.min_clear = min(self.min_clear, clear)
         preds = predict_all(inflate_vrus(obstacles), self.pp) if obstacles else []
+        self.tracker.traffic = self.tc.query(self.tracker.s_route)
         steer, throttle, brake, info = self.tracker.step(t, rx, ry, yaw, v, a_long, self.dt, preds)
         if info.get("done"):
             throttle, brake = 0.0, 1.0

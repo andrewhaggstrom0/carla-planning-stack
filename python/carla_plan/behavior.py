@@ -26,6 +26,8 @@ class State(str, Enum):
     JUNCTION_APPROACH = "JunctionApproach"
     JUNCTION_YIELD = "JunctionYield"
     JUNCTION_CROSS = "JunctionCross"
+    TRAFFIC_LIGHT_STOP = "TrafficLightStop"
+    STOP_SIGN = "StopSign"
 
 
 @dataclass
@@ -62,6 +64,9 @@ class Observation:
     junction_stop_s: float = INF          # route s of the stop line before the next junction
     in_junction: bool = False
     conflict_time: float = INF            # s until crossing traffic reaches our path through it
+    tl_stop_s: float = INF                # route s (rear axle) to stop at for the next traffic light
+    tl_state: str = ""                    # its state: Red / Yellow / Green / ...
+    sign_stop_s: float = INF              # route s (rear axle) to stop at for the next stop sign
     planner_emergency: bool = False
 
 
@@ -93,6 +98,9 @@ class BehaviorParams:
     change_time: float = 3.5         # s   } a pass needs v*(2*change_time + pass_gain/dv) of road
     pass_gain: float = 25.0          # m   } before the next junction's stop line; a return needs
     return_margin: float = 5.0       # m   } v*change_time + return_margin (unless urgent)
+    tl_range: float = 45.0           # m   traffic lights / stop signs closer than this are acted on
+    sign_wait: float = 1.0           # s   standing still at a stop sign before moving on
+    sign_tol: float = 1.5            # m   "at the line" tolerance for a stop sign
 
 
 @dataclass
@@ -128,6 +136,9 @@ class BehaviorFSM:
         self._quiet_since: Optional[float] = None
         self._ok_since: Optional[float] = None
         self._inside = False         # JunctionCross: have we been inside the junction yet
+        self._sign_done: Optional[float] = None   # stop line of the last stop sign we fully stopped at
+        self._sign_since: Optional[float] = None
+        self._tl_go: Optional[float] = None       # light line we committed to on yellow
 
     # -- helpers --------------------------------------------------------------------------------
     def _go(self, t: float, new: State, reason: str) -> None:
@@ -166,6 +177,11 @@ class BehaviorFSM:
         # 2. lane change in progress
         if self.state in (State.CHANGE_LEFT, State.CHANGE_RIGHT):
             return self._continue_change(o)
+
+        # 2b. traffic lights and stop signs (before junction gap acceptance, which follows on green)
+        td = self._traffic(o)
+        if td is not None:
+            return td
 
         # 3. junctions: approach slowly, yield at the line until the gap is acceptable, commit
         jd = self._junction(o)
@@ -213,6 +229,46 @@ class BehaviorFSM:
             self._go(o.t, State.LANE_FOLLOW,
                      "obstacle ahead, waiting for a lane change" if blocked else "lane clear")
         return self._keep_lane(o)
+
+    def _traffic(self, o: Observation) -> Optional[Directive]:
+        p, own = self.p, o.own.d_center
+        near = o.blocker_gap < o.v ** 2 / (2.0 * p.b_comfort) + p.stop_commit
+        b_stop = o.blocker_stop_s if near else INF
+        # stop sign: one full stop at the line, then normal logic (junction gap acceptance) continues
+        done = self._sign_done is not None and abs(o.sign_stop_s - self._sign_done) < 1.0
+        if math.isfinite(o.sign_stop_s) and not done:
+            dist = o.sign_stop_s - o.s
+            if dist < -p.sign_tol:                   # past it without stopping: never stop inside
+                self._sign_done = o.sign_stop_s
+            elif dist < p.tl_range:
+                if abs(dist) <= p.sign_tol and o.v < 0.1:
+                    if self._sign_since is None:
+                        self._sign_since = o.t
+                    if o.t - self._sign_since >= p.sign_wait - 1e-9:
+                        self._sign_done, self._sign_since = o.sign_stop_s, None
+                        self._go(o.t, State.LANE_FOLLOW, "stop sign: full stop made")
+                        return None
+                else:
+                    self._sign_since = None
+                self._go(o.t, State.STOP_SIGN, f"stop sign in {max(dist, 0.0):.0f} m")
+                return Directive(self.state, own, [own], min(o.sign_stop_s, b_stop), "stop sign", p.v_junction)
+        # traffic light: red -> stop; yellow -> stop only if a comfortable stop is still possible,
+        # otherwise commit to this line (a yellow->red flip a moment later must not cause a panic stop)
+        if math.isfinite(o.tl_stop_s) and o.tl_state in ("Red", "Yellow"):
+            dist = o.tl_stop_s - o.s
+            committed = self._tl_go is not None and abs(self._tl_go - o.tl_stop_s) < 1.0
+            comfortable = dist > o.v ** 2 / (2.0 * p.b_comfort) - 0.5
+            if -0.5 < dist < p.tl_range and not committed:
+                if o.tl_state == "Red" or comfortable or self.state == State.TRAFFIC_LIGHT_STOP:
+                    self._go(o.t, State.TRAFFIC_LIGHT_STOP, f"{o.tl_state.lower()} light in {max(dist, 0.0):.0f} m")
+                    return Directive(self.state, own, [own], min(o.tl_stop_s, b_stop), "traffic light")
+                self._tl_go = o.tl_stop_s            # yellow, too close to stop comfortably: go
+        if self.state == State.TRAFFIC_LIGHT_STOP:
+            self._go(o.t, State.LANE_FOLLOW, "light turned green" if o.tl_state not in ("Red", "Yellow")
+                     else "passed the stop line while " + o.tl_state.lower())
+        elif self.state == State.STOP_SIGN:
+            self._go(o.t, State.LANE_FOLLOW, "stop sign handled")
+        return None
 
     def _junction(self, o: Observation) -> Optional[Directive]:
         p, own = self.p, o.own.d_center

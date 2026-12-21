@@ -74,6 +74,8 @@ class TrackerConfig:
     vru_band: float = 3.5          # m    } pedestrians this close to our lane centre (lane + kerb)
     vru_lane: float = 2.5          # m    pedestrian this close to our lane centre is IN the lane: stop, wait
     vru_lookahead: float = 3.0     # s    ...or predicted to be in it within this long: stop, wait
+    tl_stop_gap: float = 1.0       # m    front bumper stops this far before a traffic light's line
+    line_decel: float = 2.0        # m/s^2 controller-enforced stopping profile to behavior stop lines
     vru_range: float = 40.0        # m    } and this far ahead cap our speed at
     vru_speed: float = 3.0         # m/s  } sqrt(vru_speed^2 + 2*vru_decel*(gap - vru_buffer))
     vru_decel: float = 2.0         # m/s^2}
@@ -405,6 +407,7 @@ class PlannerTracker:
             j_stop = nj[0] - c.junction_stop_gap - (cp.rear_to_center + half_len)
             if in_jct or j_stop - meas.s < 40.0:
                 t_conf = self._junction_conflict(nj[0], nj[1])
+        tc = getattr(self, 'traffic', None) or {}      # traffic lights / stop signs from the caller (8.5)
         own_lane_end = INF
         if k_car != 0:
             for sv in np.arange(meas.s, min(meas.s + 60.0, self.path.length), 2.0):
@@ -418,6 +421,8 @@ class PlannerTracker:
                         lead_gap=lead_gap, lead_v=lead_v, blocker_gap=blocker_gap,
                         blocker_stop_s=blocker_stop, own_lane_end=own_lane_end,
                         junction_stop_s=j_stop, in_junction=in_jct, conflict_time=t_conf,
+                        tl_stop_s=tc.get('tl_line_s', INF) - (cp.rear_to_center + half_len) - c.tl_stop_gap,
+                        tl_state=tc.get('tl_state', ''), sign_stop_s=tc.get('sign_s', INF) - cp.rear_to_center,
                         planner_emergency=bool(getattr(self, "emergency", False)))
         n_log = len(self.fsm.log)
         d = self.fsm.step(o)
@@ -648,7 +653,18 @@ class PlannerTracker:
         # every branch that sets v_ref without the slew limiter resets its memory to 0, so the
         # reference ramps up from rest after a stop/hold instead of resuming the pre-stop speed
         hold_for_vru = getattr(self, "last_v_lead", float("inf")) <= 0.05 and v < 0.5
-        if self.holding or self.standstill or hold_for_vru:   # hold_for_vru: someone in our lane ahead
+        # behavior stop lines (red light, stop sign, yield, obstacle) are enforced here, not only by the
+        # plan: within braking range v_ref follows a line_decel stopping profile to the line, and at the
+        # line the car holds until the FSM lifts it (plans can end with residual speed, or give up on a
+        # stop that became infeasible close to the line and drive on)
+        dr = getattr(self, "directive", None)
+        line_cap, at_line = float("inf"), False
+        if dr is not None and np.isfinite(dr.s_stop):
+            dist = dr.s_stop - meas.s
+            if -1.5 < dist <= v * v / (2.0 * self.cfg.line_decel) + 2.0:
+                line_cap = (2.0 * self.cfg.line_decel * max(0.0, dist - 0.2)) ** 0.5
+            at_line = -1.5 < dist < 0.5 and v < 0.5
+        if self.holding or self.standstill or hold_for_vru or at_line:
             v_ref, a_ref = 0.0, 0.0
             self._v_ref_prev = 0.0
         elif self.emergency:
@@ -662,6 +678,9 @@ class PlannerTracker:
             k = int(np.argmin(v_win))
             v_ref = float(v_win[k])
             v_ref = self._slew_v_ref(v_ref, dt)
+            if v_ref > line_cap:                 # stop-line profile overrides the plan
+                v_ref = line_cap
+                self._v_ref_prev = v_ref
             a_ref = float(np.interp(times[k], self.arr[:, T_], self.arr[:, A_]))
         else:
             v_ref, a_ref = 0.0, 0.0

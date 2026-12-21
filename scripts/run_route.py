@@ -21,6 +21,7 @@ from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, Mot
 from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
 from carla_plan.lanes import build_lane_map
+from carla_plan.traffic_control import TrafficControl
 from carla_plan.planning_loop import PlannerTracker, inflate_vrus
 from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
@@ -291,6 +292,8 @@ def main():
             tracker.collision = cp
             if cfg.planner.use_lanes:
                 tracker.lane_map = build_lane_map(sim.map, path)
+                tracker._tc = TrafficControl(sim.world, sim.map, path)
+                print('planner: traffic control:', tracker._tc.summary())
                 tracker.limits.d_min, tracker.limits.d_max = -10.0, 10.0   # the lane corridor decides
                 print("planner: lane-aware corridor from the CARLA map")
             else:
@@ -355,6 +358,8 @@ def main():
                     a_long = acc.x * cyaw + acc.y * syaw
                     replans_before = tracker.stats["replans"]
                     preds = predict_all(inflate_vrus(obstacles), pp) if obstacles else []
+                    if getattr(tracker, '_tc', None) is not None:
+                        tracker.traffic = tracker._tc.query(tracker.s_route)
                     steer, throttle, brake, info = tracker.step(tick * dt, rx, ry, yaw, v, a_long, dt,
                                                                 preds)
                     if tracker.stats["replans"] > replans_before and tracker.arr is not None \
