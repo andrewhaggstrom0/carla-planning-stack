@@ -107,3 +107,31 @@ def test_opposite_direction_stop_line_ignored():
     lt._stops = [back]
     tc = TrafficControl(World([lt]), Map(), path())
     assert tc.lights == []
+
+
+class JunctionMap(Map):
+    """Inside the junction, a point off the lane centre snaps to an overlapping connector (other lane id)."""
+    def get_waypoint(self, loc):
+        w = WP(loc.x, loc.y)
+        if w.is_junction and abs(loc.y) > 0.01:
+            w.lane_id = -2
+        return w if abs(loc.y) < 3.5 else None
+
+
+def test_light_inside_junction_found_by_geometry_despite_lane_id():
+    # pole at (55, -5): its trigger volume is inside the junction (x 50..70); the snapped point's lane id
+    # differs from our path's, but it lies on our lane geometrically
+    lt = Light(9, TF(Loc(55.0, -5.0), 90.0), Loc(5.0, 0.0, 0.0), Loc(1.5, 3.0, 1.0), stop_wps=[])
+    tc = TrafficControl(World([lt]), JunctionMap(), path())
+    assert len(tc.lights) == 1 and abs(tc.lights[0][0] - 55.0) < 0.6 and tc.rejected == []
+
+
+def test_crossing_traffic_line_rejected_and_reported():
+    lt = light_without_stop_waypoints()
+    lt.trigger_volume = Box(Loc(500.0, 0.0, 0.0), Loc(1.0, 1.0, 1.0))
+    cross = WP(60.0)
+    cross.transform = TF(Loc(60.0, 1.0), 90.0)       # a line for traffic crossing our path
+    lt._stops = [cross]
+    tc = TrafficControl(World([lt]), Map(), path())
+    assert tc.lights == [] and tc.rejected and tc.rejected[0][3] == "direction"
+    assert "near-miss" in tc.summary()

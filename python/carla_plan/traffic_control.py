@@ -9,7 +9,7 @@ import math
 class TrafficControl:
     def __init__(self, world, cmap, path, max_d=3.5):
         self.path = path
-        self.lights, self.signs = [], []
+        self.lights, self.signs, self.rejected = [], [], []
         L = path.length
 
         def same_lane(loc, s):
@@ -45,18 +45,29 @@ class TrafficControl:
             return out
 
         for tl in world.get_actors().filter("traffic.traffic_light*"):
-            best = None
+            best, near = None, None
             for wp in list(tl.get_stop_waypoints()) + sr_waypoints(tl):
                 loc = wp.transform.location
                 f = path.to_frenet(loc.x, loc.y, 0.0, L)
-                if not (0.0 < f.s < L and abs(f.d) < max_d):
+                if not 0.0 < f.s < L:
                     continue
-                if math.cos(math.radians(wp.transform.rotation.yaw) - path.heading(f.s)) <= 0.0:
-                    continue                      # a stop line for the opposite direction
-                if same_lane(loc, f.s) or same_lane(loc, max(0.0, f.s - 1.0)):
+                why = None
+                if abs(f.d) >= max_d:
+                    why = "off path"
+                elif math.cos(math.radians(wp.transform.rotation.yaw) - path.heading(f.s)) <= 0.5:
+                    why = "direction"                 # opposite or crossing traffic's line
+                elif not (abs(f.d) < 0.5 * max_d      # on our lane by geometry (lane ids are ambiguous
+                          or same_lane(loc, f.s)      # where junction connectors overlap)
+                          or same_lane(loc, max(0.0, f.s - 1.0))):
+                    why = "lane"
+                if why is None:
                     best = f.s if best is None else min(best, f.s)
+                elif abs(f.d) < 6.0 and (near is None or abs(f.d) < abs(near[1])):
+                    near = (f.s, f.d, why)
             if best is not None:
                 self.lights.append((best, tl))
+            elif near is not None:
+                self.rejected.append((tl.id,) + near)
         for sg in world.get_actors().filter("traffic.stop*"):
             c = sg.get_transform().transform(sg.trigger_volume.location)
             f = path.to_frenet(c.x, c.y, 0.0, L)
@@ -80,4 +91,6 @@ class TrafficControl:
 
     def summary(self):
         return f"{len(self.lights)} light stop lines at s={[f'{s:.0f}(tl {tl.id})' for s, tl in self.lights]}, " \
-               f"{len(self.signs)} stop signs at s={[round(s) for s in self.signs]}"
+               f"{len(self.signs)} stop signs at s={[round(s) for s in self.signs]}" + \
+               (f"; near-miss lights {[(i, round(s), round(d, 1), why) for i, s, d, why in self.rejected[:6]]}"
+                if self.rejected else "")
