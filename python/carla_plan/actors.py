@@ -22,6 +22,7 @@ class ObstacleTracker:
     def __init__(self, world, ego_id: int, max_range: float = 60.0, yaw_rate_alpha: float = 0.3):
         self.world, self.ego_id, self.max_range, self.alpha = world, ego_id, max_range, yaw_rate_alpha
         self._prev = {}   # actor id -> (t, yaw, filtered yaw rate)
+        self._map = None  # for lane headings (prediction aligns lane changes with the lane)
 
     def update(self, t: float, ego_x: float, ego_y: float) -> list:
         out, seen = [], {}
@@ -44,9 +45,24 @@ class ObstacleTracker:
                     w = (1 - self.alpha) * w0 + self.alpha * _wrap(yaw - yaw0) / (t - t0)
             seen[a.id] = (t, yaw, w)
             out.append(ObstacleState(id=a.id, x=c.x, y=c.y, yaw=yaw, v=v, yaw_rate=w,
-                                     length=2.0 * bb.extent.x, width=2.0 * bb.extent.y))
+                                     length=2.0 * bb.extent.x, width=2.0 * bb.extent.y,
+                                     lane_yaw=self._lane_yaw(a, c, yaw)))
         self._prev = seen
         return out
+
+
+    def _lane_yaw(self, actor, c, yaw):
+        """Heading of the driving lane a vehicle is in (NaN for walkers, inside junctions where lanes
+        overlap, or when the lane runs against the car's heading by more than 60 deg)."""
+        if not actor.type_id.startswith("vehicle."):
+            return math.nan
+        if self._map is None:
+            self._map = self.world.get_map()
+        wp = self._map.get_waypoint(c)
+        if wp is None or wp.is_junction:
+            return math.nan
+        ly = math.radians(wp.transform.rotation.yaw)
+        return ly if abs(_wrap(yaw - ly)) < math.radians(60.0) else math.nan
 
 
 def footprint(cp):

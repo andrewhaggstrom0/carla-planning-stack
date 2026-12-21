@@ -201,6 +201,8 @@ class PlannerAgent(AutonomousAgent):
                                min_clearance_m=(round(self.min_clear, 2) if self.min_clear < 1e9 else None),
                                replans_failed=st.get("failed"), emergency_ticks=st.get("emergency_ticks"),
                                behavior_replans=st.get("behavior_replans", {}),
+                               cutin_leads=getattr(self.tracker, "cutin_leads", 0),
+                               fail_at=st.get("fail_at", [])[:30],
                                behavior_log=[f"{t:.1f}s {a}->{b}: {r}" for t, a, b, r in fsm.log] if fsm else [])
                 (self.run_dir / "summary.json").write_text(json.dumps(summary, indent=1))
                 print(f"[PlannerAgent] summary: failed {summary['replans_failed']}, "

@@ -14,9 +14,11 @@ ObstacleState car(double x, double y, double yaw, double v, double yaw_rate = 0.
   o.x = x; o.y = y; o.yaw = yaw; o.v = v; o.yaw_rate = yaw_rate;
   return o;
 }
-PredictionParams params(MotionModel m) {
+PredictionParams params(MotionModel m, double decay = 0.0, double align = 0.0) {
   PredictionParams p;
   p.model = m;
+  p.yaw_rate_decay = decay;  // the exact-CTRV tests use the classic constant turn rate
+  p.lane_align = align;
   return p;
 }
 }  // namespace
@@ -73,6 +75,37 @@ TEST(Prediction, CtrvClampsNoisyYawRate) {
   // 3 rad/s is noise (or a spin); clamped to 1 rad/s it is a 5 m radius at 5 m/s
   const auto pr = predict(car(0, 0, 0, 5.0, 3.0), params(MotionModel::CTRV));
   for (const auto& q : pr.poses) EXPECT_NEAR(std::hypot(q.x, q.y - 5.0), 5.0, 1e-9);
+}
+
+TEST(Prediction, DecayingTurnStopsTurning) {
+  // 5 m/s, 0.3 rad/s, tau 1 s: heading turns by at most w * tau = 0.3 rad; classic CTRV circles back
+  const auto pr = predict(car(0, 0, 0, 5.0, 0.3), params(MotionModel::CTRV, 1.0));
+  const auto classic = predict(car(0, 0, 0, 5.0, 0.3), params(MotionModel::CTRV));
+  EXPECT_NEAR(pr.poses.back().yaw, 0.3 * (1.0 - std::exp(-5.0)), 1e-4);
+  for (std::size_t i = 1; i < pr.poses.size(); ++i)  // speed preserved along the path
+    EXPECT_NEAR(std::hypot(pr.poses[i].x - pr.poses[i - 1].x, pr.poses[i].y - pr.poses[i - 1].y), 0.5, 1e-3);
+  EXPECT_GT(pr.poses.back().x, 22.0);
+  EXPECT_LT(classic.poses.back().x, 17.0);
+}
+
+TEST(Prediction, LaneChangeEndsParallelToTheLane) {
+  // merging: heading 0.3 rad off a lane along +x, turning further at 0.3 rad/s. Pulled to the lane
+  // heading it ends parallel to it after a bounded sideways move (classic CTRV: ~15 m sideways)
+  auto o = car(0, 0, 0.3, 5.0, 0.3);
+  o.lane_yaw = 0.0;
+  const auto pr = predict(o, params(MotionModel::CTRV, 1.0, 1.0));
+  EXPECT_NEAR(pr.poses.back().yaw, 0.0, 0.05);
+  EXPECT_LT(pr.poses.back().y, 4.0);
+  EXPECT_NEAR(pr.poses.back().y - pr.poses[pr.poses.size() - 11].y, 0.0, 0.3);  // last second ~parallel
+}
+
+TEST(Prediction, DefaultsDecayAndAlign) {
+  auto o = car(0, 0, 0.3, 5.0, 0.0);
+  o.lane_yaw = 0.0;
+  const auto pr = predict(o, PredictionParams{});
+  EXPECT_NEAR(pr.poses.back().yaw, 0.0, 0.05);           // aligns even with no measured turn rate
+  const auto walker = predict(car(0, 0, 0.3, 1.5, 0.0), PredictionParams{});
+  EXPECT_NEAR(walker.poses.back().yaw, 0.3, 1e-12);       // no lane: unchanged straight line
 }
 
 TEST(Prediction, PredictAllKeepsOrderAndIds) {

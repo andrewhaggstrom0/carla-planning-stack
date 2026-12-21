@@ -140,15 +140,15 @@
 
   py::class_<ObstacleState>(m, "ObstacleState")
       .def(py::init([](int id, double x, double y, double yaw, double v, double yaw_rate,
-                       double length, double width) {
+                       double length, double width, double lane_yaw) {
              ObstacleState o;
              o.id = id; o.x = x; o.y = y; o.yaw = yaw; o.v = v; o.yaw_rate = yaw_rate;
-             o.length = length; o.width = width;
+             o.length = length; o.width = width; o.lane_yaw = lane_yaw;
              return o;
            }),
            py::arg("id") = -1, py::arg("x") = 0.0, py::arg("y") = 0.0, py::arg("yaw") = 0.0,
            py::arg("v") = 0.0, py::arg("yaw_rate") = 0.0, py::arg("length") = 4.5,
-           py::arg("width") = 2.0)
+           py::arg("width") = 2.0, py::arg("lane_yaw") = std::numeric_limits<double>::quiet_NaN())
       .def_readwrite("id", &ObstacleState::id)
       .def_readwrite("x", &ObstacleState::x)
       .def_readwrite("y", &ObstacleState::y)
@@ -156,7 +156,8 @@
       .def_readwrite("v", &ObstacleState::v)
       .def_readwrite("yaw_rate", &ObstacleState::yaw_rate)
       .def_readwrite("length", &ObstacleState::length)
-      .def_readwrite("width", &ObstacleState::width);
+      .def_readwrite("width", &ObstacleState::width)
+      .def_readwrite("lane_yaw", &ObstacleState::lane_yaw);
 
   py::class_<PredictedPose>(m, "PredictedPose")
       .def_readonly("t", &PredictedPose::t)
@@ -179,7 +180,9 @@
       .def_readwrite("model", &PredictionParams::model)
       .def_readwrite("horizon", &PredictionParams::horizon)
       .def_readwrite("dt", &PredictionParams::dt)
-      .def_readwrite("max_yaw_rate", &PredictionParams::max_yaw_rate);
+      .def_readwrite("max_yaw_rate", &PredictionParams::max_yaw_rate)
+      .def_readwrite("yaw_rate_decay", &PredictionParams::yaw_rate_decay)
+      .def_readwrite("lane_align", &PredictionParams::lane_align);
 
   m.def("predict", &carla_plan::predict, py::arg("obstacle"), py::arg("params"));
   m.def("predict_all", &carla_plan::predict_all, py::arg("obstacles"), py::arg("params"));

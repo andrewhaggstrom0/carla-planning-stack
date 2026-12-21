@@ -76,6 +76,13 @@ class TrackerConfig:
     vru_lookahead: float = 3.0     # s    ...or predicted to be in it within this long: stop, wait
     tl_stop_gap: float = 1.0       # m    front bumper stops this far before a traffic light's line
     line_decel: float = 2.0        # m/s^2 controller-enforced stopping profile to behavior stop lines
+    line_decel_hard: float = 3.0   # m/s^2 safety cap applied after the jerk-limited slew (never exceeded)
+    line_taper: float = 2.0        # m: inside this, the profile becomes k*d^(2/3): decel fades to 0 at the line
+    line_lead: float = 0.3         # s: profile evaluated v*line_lead ahead (the car lags v_ref by ~this)
+    v_ref_jerk: float = 5.0        # m/s^3 limit on how fast the slewed v_ref's rate may change
+    v_ref_band: float = 0.1        # m/s: target changes smaller than this (replan noise) are not chased
+    stop_brake: float = 0.3        # max brake while rolling to a stop at a line / goal (no snap at the end)
+    cutin_lookahead: float = 3.0   # s: a moving car predicted to enter our lane within this is a lead NOW
     vru_range: float = 40.0        # m    } and this far ahead cap our speed at
     vru_speed: float = 3.0         # m/s  } sqrt(vru_speed^2 + 2*vru_decel*(gap - vru_buffer))
     vru_decel: float = 2.0         # m/s^2}
@@ -468,12 +475,43 @@ class PlannerTracker:
         the PID would turn that into a jolt. Emergencies and stand-still holds pass unchanged."""
         prev = getattr(self, "_v_ref_prev", None)
         if prev is None or getattr(self, "emergency", False) or getattr(self, "standstill", False):
-            self._v_ref_prev = v_ref
+            self._v_ref_prev, self._a_slew = v_ref, 0.0
             return v_ref
         c = self.cfg
-        v_ref = min(max(v_ref, prev - c.v_ref_decel * dt), prev + c.v_ref_accel * dt)
+        a_prev = getattr(self, "_a_slew", 0.0)
+        # rate needed to reach the target this tick, limited in size (accel/decel) and in how fast it
+        # may change (jerk): a stop-line profile or a replan step then ramps in instead of stepping
+        # time-optimal jerk-limited tracking: move only as fast as the rate can still be brought back to
+        # zero on arrival (a naive jerk clamp overshoots and limit-cycles at +-jerk); replan noise inside
+        # the deadband is not chased
+        e = v_ref - prev
+        e = 0.0 if abs(e) < c.v_ref_band else e - float(np.sign(e)) * c.v_ref_band
+        rate = float(np.sign(e)) * (2.0 * c.v_ref_jerk * abs(e)) ** 0.5
+        rate = min(max(rate, a_prev - c.v_ref_jerk * dt), a_prev + c.v_ref_jerk * dt)
+        rate = min(max(rate, -c.v_ref_decel), c.v_ref_accel)
+        v_ref = max(0.0, prev + rate * dt)
+        self._a_slew = (v_ref - prev) / dt
         self._v_ref_prev = v_ref
         return v_ref
+
+    def _line_profile(self, d, b):
+        """Speed allowed d m before a stop point: sqrt(2*b*d), tapering to k*d^(2/3) inside line_taper
+        (matched at the taper start). Following it, decel fades to 0 at the line: no end-of-stop snap."""
+        d = max(0.0, d)
+        dt_ = self.cfg.line_taper
+        k = (2.0 * b * dt_) ** 0.5 / dt_ ** (2.0 / 3.0)
+        return min((2.0 * b * d) ** 0.5, k * d ** (2.0 / 3.0))
+
+    def _merges_in(self, pr, s_now, d_lane, half):
+        """True if this obstacle's prediction enters our lane, ahead of us, within cutin_lookahead s."""
+        q0 = pr.poses[0]
+        for q in pr.poses:
+            if q.t - q0.t > self.cfg.cutin_lookahead:
+                break
+            fq = self.path.to_frenet(q.x, q.y, s_now - 10.0, s_now + 80.0)
+            if fq.s > s_now and abs(fq.d - d_lane) < half:
+                return True
+        return False
 
     def _lattice_copy(self, d_targets, durations):
         params = LatticeParams()
@@ -530,8 +568,15 @@ class PlannerTracker:
                     gap = max(0.0, (f.s - pr.length / 2.0) - front)
                     v0 = 0.0 if soon else c.vru_speed
                     best = min(best, (v0 ** 2 + 2.0 * c.vru_decel * max(0.0, gap - c.vru_buffer)) ** 0.5)
-            if f.s <= s_now or f.s - s_now > reach or abs(f.d - d_lane) > pr.width / 2.0 + half_lane:
+            if f.s <= s_now or f.s - s_now > reach:
                 continue
+            merging = False
+            if abs(f.d - d_lane) > pr.width / 2.0 + half_lane:
+                # not in our lane yet: a vehicle predicted to enter it soon (cut-in) is followed already,
+                # so we ease off early instead of the planner running out of safe plans
+                if pr.length < 3.0 or not self._merges_in(pr, s_now, d_lane, pr.width / 2.0 + half_lane):
+                    continue
+                merging = True
             v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
             if v <= c.min_lead_speed:      # stopped cars: pass them or stop behind (_blocking_stop)
                 continue
@@ -541,6 +586,10 @@ class PlannerTracker:
                 hint = fq.s
                 lead_s.append(fq.s - pr.length / 2.0)
             ts = np.array([q.t - q0.t for q in pr.poses])
+            if merging and (lead_s[-1] - lead_s[0]) < 0.5 * v * float(ts[-1]):
+                continue                   # crossing, not merging: junction logic handles it
+            if merging:
+                self.cutin_leads = getattr(self, "cutin_leads", 0) + 1
             lead_v = np.maximum(np.gradient(np.array(lead_s), ts), 0.0).tolist()
             dt = float(ts[1])
             r_lead = idm_rollout(front, v_now, lead_s, lead_v, c.idm_preview, dt, p)
@@ -658,33 +707,37 @@ class PlannerTracker:
         # line the car holds until the FSM lifts it (plans can end with residual speed, or give up on a
         # stop that became infeasible close to the line and drive on)
         dr = getattr(self, "directive", None)
-        line_cap, at_line = float("inf"), False
+        line_cap, line_hard, at_line = float("inf"), float("inf"), False
         if dr is not None and np.isfinite(dr.s_stop):
             dist = dr.s_stop - meas.s
-            if -1.5 < dist <= v * v / (2.0 * self.cfg.line_decel) + 2.0:
-                line_cap = (2.0 * self.cfg.line_decel * max(0.0, dist - 0.2)) ** 0.5
+            if -1.5 < dist <= v * v / (2.0 * self.cfg.line_decel) + 8.0:
+                d_eff = dist - 0.2 - v * self.cfg.line_lead
+                line_cap = self._line_profile(d_eff, self.cfg.line_decel)        # through the slew
+                line_hard = self._line_profile(d_eff, self.cfg.line_decel_hard)  # after it
             at_line = -1.5 < dist < 0.5 and v < 0.5
         if self.holding or self.standstill or hold_for_vru or at_line:
             v_ref, a_ref = 0.0, 0.0
-            self._v_ref_prev = 0.0
+            self._v_ref_prev, self._a_slew = 0.0, 0.0
         elif self.emergency:
             v_ref, a_ref = 0.0, self.limits.a_min   # full planned braking
-            self._v_ref_prev = 0.0
+            self._v_ref_prev, self._a_slew = 0.0, 0.0
             self.stats["emergency_ticks"] += 1
         elif self.arr is not None:
             tr = t - self.t_plan
             times = np.linspace(tr, tr + self.cfg.speed_preview_s, 6)
             v_win = np.interp(times, self.arr[:, T_], self.arr[:, V_])
             k = int(np.argmin(v_win))
-            v_ref = float(v_win[k])
+            v_ref = min(float(v_win[k]), line_cap)   # stop-line profile enters jerk-limited
             v_ref = self._slew_v_ref(v_ref, dt)
-            if v_ref > line_cap:                 # stop-line profile overrides the plan
-                v_ref = line_cap
+            if v_ref > line_hard:                # safety: the slew may lag; never exceed the hard profile
+                v_ref = line_hard
                 self._v_ref_prev = v_ref
             a_ref = float(np.interp(times[k], self.arr[:, T_], self.arr[:, A_]))
+            if v_ref < float(v_win[k]) - 0.05:   # profile/slew is in charge: feed forward its decel
+                a_ref = min(a_ref, getattr(self, "_a_slew", a_ref))
         else:
             v_ref, a_ref = 0.0, 0.0
-            self._v_ref_prev = 0.0
+            self._v_ref_prev, self._a_slew = 0.0, 0.0
         u = self.pid.step(v_ref, a_ref, v, dt)
         stopped_at_goal = self.holding and v < 0.2
         info = dict(v_ref=v_ref, ey=out.ey, solved=out.solved, solve_ms=out.solve_ms,
@@ -693,4 +746,9 @@ class PlannerTracker:
                     stopping=bool(self.traj.stopping) if self.traj is not None else False,
                     emergency=self.emergency, obstacle_stop=self.plan_s_stop < self.s_stop)
         self._log_plan(t, info)
-        return out.steer, max(u, 0.0), max(-u, 0.0), info
+        brake = max(-u, 0.0)
+        if (not self.emergency and v > 0.1
+                and (at_line or self.holding or (np.isfinite(line_cap) and line_cap < 2.0 and v < 2.0))):
+            brake = min(brake, self.cfg.stop_brake)
+        info["brake_capped"] = brake < max(-u, 0.0)
+        return out.steer, max(u, 0.0), brake, info
