@@ -71,12 +71,29 @@ class TrackerConfig:
     v_ref_accel: float = 2.0       # m/s^2 } slew limits on the speed reference handed to the PID:
     v_ref_decel: float = 3.0       # m/s^2 } replans can step the 0.5 s preview (emergency bypasses)
     junction_stop_gap: float = 1.0 # m    front bumper stops this far before a junction entry
+    vru_band: float = 3.5          # m    } pedestrians this close to our lane centre (lane + kerb)
+    vru_lane: float = 2.5          # m    pedestrian this close to our lane centre is IN the lane: stop, wait
+    vru_lookahead: float = 3.0     # s    ...or predicted to be in it within this long: stop, wait
+    vru_range: float = 40.0        # m    } and this far ahead cap our speed at
+    vru_speed: float = 3.0         # m/s  } sqrt(vru_speed^2 + 2*vru_decel*(gap - vru_buffer))
+    vru_decel: float = 2.0         # m/s^2}
+    vru_buffer: float = 6.0        # m    }
     standstill_speed: float = 0.5  # m/s: below this, "no plan" just means keep standing still
     # --- lanes (Step 7, used only when a LaneMap is given) ---
     lane_encroach: float = 0.5     # m we may cross a line into an ONCOMING lane (nudge past a car)
     lane_lookahead: float = 20.0   # m ahead where lateral targets (lane centres) are read
     nudge: float = 1.0             # m: extra lateral targets at our lane centre +- nudge
     start_taper: float = 15.0      # m over which the corridor is widened to include where we are
+
+
+def inflate_vrus(obstacles, margin=0.5):
+    """Pedestrians/cyclists (small footprints) get `margin` m more on every side before prediction,
+    so collision checks and proximity costs keep more distance from them."""
+    for o in obstacles:
+        if o.length < 3.0:
+            o.length += 2.0 * margin
+            o.width += 2.0 * margin
+    return obstacles
 
 
 class PlannerTracker:
@@ -120,7 +137,9 @@ class PlannerTracker:
         # jolt) makes ALL of them fail the accel check at their first point. Clamp it inside.
         lim = self.limits
         meas = FrenetState(s=meas.s, s_d=meas.s_d,
-                           s_dd=min(max(meas.s_dd, 0.9 * lim.a_min), 0.9 * lim.a_max),
+                           s_dd=(max(0.0, min(max(meas.s_dd, 0.9 * lim.a_min), 0.9 * lim.a_max))
+                                 if meas.s_d < 0.3 else          # stopped: cannot be decelerating
+                                 min(max(meas.s_dd, 0.9 * lim.a_min), 0.9 * lim.a_max)),
                            d=meas.d, d_d=meas.d_d, d_dd=min(max(meas.d_dd, -2.0), 2.0))
         start, source = meas, "measured"
         if self.traj is not None:
@@ -198,6 +217,8 @@ class PlannerTracker:
             # with obstacles around, an unplannable moment means brake; on an empty road the
             # previous plan is still safe to follow, so keep it (the 5.5 behaviour)
             self.emergency = bool(self.predictions) or self.traj is None
+            if self.emergency and _os.environ.get("STALE_DROP", "0") == "1":   # off: A/B showed it stalls restarts
+                self.traj = None          # never resume a stale pre-emergency plan: restart from reality
             why = {}
             for ev in res.evals:
                 k = str(ev.reason).split(".")[-1]
@@ -488,6 +509,22 @@ class PlannerTracker:
         for pr in self.predictions:
             q0, q1 = pr.poses[0], pr.poses[1]
             f = self.path.to_frenet(q0.x, q0.y, s_now - 10.0, s_now + 80.0)
+            # pedestrians (small footprints) ahead: in our lane now or predicted in it within vru_lookahead
+            # -> stop vru_buffer short and wait; merely beside the lane -> pass at vru_speed
+            if pr.length < 3.0 and s_now < f.s and f.s - s_now < c.vru_range:
+                near = abs(f.d - d_lane) < c.vru_band
+                soon = False
+                for q in pr.poses:
+                    if q.t - q0.t > c.vru_lookahead:
+                        break
+                    fq = self.path.to_frenet(q.x, q.y, s_now - 10.0, s_now + 80.0)
+                    if abs(fq.d - d_lane) < c.vru_lane and fq.s > s_now:
+                        soon = True
+                        break
+                if near or soon:
+                    gap = max(0.0, (f.s - pr.length / 2.0) - front)
+                    v0 = 0.0 if soon else c.vru_speed
+                    best = min(best, (v0 ** 2 + 2.0 * c.vru_decel * max(0.0, gap - c.vru_buffer)) ** 0.5)
             if f.s <= s_now or f.s - s_now > reach or abs(f.d - d_lane) > pr.width / 2.0 + half_lane:
                 continue
             v = ((q1.x - q0.x) ** 2 + (q1.y - q0.y) ** 2) ** 0.5 / max(q1.t - q0.t, 1e-6)
@@ -505,6 +542,7 @@ class PlannerTracker:
             r_free = idm_rollout(front, v_now, [], [], c.idm_preview, dt, p)
             if r_lead.v[-1] < r_free.v[-1] - 0.05:     # the lead actually constrains us
                 best = min(best, r_lead.v[-1])
+        self.last_v_lead = best          # debug: the speed cap this replan used (IDM + VRU)
         return best
 
     def _local_path(self, arr, prev_arr=None):
@@ -607,10 +645,15 @@ class PlannerTracker:
                                    self.s_route - 5.0, self.s_route + 20.0)
 
         # longitudinal: slowest planned speed over the next speed_preview_s of the plan
-        if self.holding or self.standstill:
+        # every branch that sets v_ref without the slew limiter resets its memory to 0, so the
+        # reference ramps up from rest after a stop/hold instead of resuming the pre-stop speed
+        hold_for_vru = getattr(self, "last_v_lead", float("inf")) <= 0.05 and v < 0.5
+        if self.holding or self.standstill or hold_for_vru:   # hold_for_vru: someone in our lane ahead
             v_ref, a_ref = 0.0, 0.0
+            self._v_ref_prev = 0.0
         elif self.emergency:
             v_ref, a_ref = 0.0, self.limits.a_min   # full planned braking
+            self._v_ref_prev = 0.0
             self.stats["emergency_ticks"] += 1
         elif self.arr is not None:
             tr = t - self.t_plan
@@ -622,6 +665,7 @@ class PlannerTracker:
             a_ref = float(np.interp(times[k], self.arr[:, T_], self.arr[:, A_]))
         else:
             v_ref, a_ref = 0.0, 0.0
+            self._v_ref_prev = 0.0
         u = self.pid.step(v_ref, a_ref, v, dt)
         stopped_at_goal = self.holding and v < 0.2
         info = dict(v_ref=v_ref, ey=out.ey, solved=out.solved, solve_ms=out.solve_ms,

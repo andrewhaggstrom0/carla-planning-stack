@@ -21,7 +21,7 @@ from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, Mot
 from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
 from carla_plan.lanes import build_lane_map
-from carla_plan.planning_loop import PlannerTracker
+from carla_plan.planning_loop import PlannerTracker, inflate_vrus
 from carla_plan.routing import plan_reference, plan_speed
 from carla_plan.runlog import RunLogger
 from carla_plan.sim import CarlaSession
@@ -354,7 +354,7 @@ def main():
                     acc = ego.get_acceleration()
                     a_long = acc.x * cyaw + acc.y * syaw
                     replans_before = tracker.stats["replans"]
-                    preds = predict_all(obstacles, pp) if obstacles else []
+                    preds = predict_all(inflate_vrus(obstacles), pp) if obstacles else []
                     steer, throttle, brake, info = tracker.step(tick * dt, rx, ry, yaw, v, a_long, dt,
                                                                 preds)
                     if tracker.stats["replans"] > replans_before and tracker.arr is not None \

@@ -19,10 +19,10 @@ import run_route as rr                       # scripts/ is on sys.path (SR adds 
 from carla_plan import (CollisionParams, FeasibilityLimits, LongitudinalPid, MotionModel, MpcController,
                         MpcParams, PidGains, PredictionParams, ReferencePath, SpeedLimits, SpeedProfile,
                         VehicleParams, predict_all, smooth_polyline)
-from carla_plan.actors import ObstacleTracker
+from carla_plan.actors import ObstacleTracker, min_clearance
 from carla_plan.config import load_config
 from carla_plan.lanes import build_lane_map
-from carla_plan.planning_loop import PlannerTracker
+from carla_plan.planning_loop import PlannerTracker, inflate_vrus
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -36,7 +36,9 @@ class PlannerAgent(AutonomousAgent):
         self.run_dir.mkdir(parents=True, exist_ok=True)
         self._csv = open(self.run_dir / "ticks.csv", "w", newline="")
         self._w = csv.writer(self._csv)
-        self._w.writerow(["t", "speed", "v_ref", "s", "d", "steer", "throttle", "brake"])
+        self._w.writerow(["t", "speed", "v_ref", "s", "d", "steer", "throttle", "brake", "clearance", "n_obs",
+                          "vru_ds", "vru_d", "vru_len_obs", "vru_len_pred", "v_lead"])
+        self.min_clear = float("inf")
 
     def sensors(self):
         return [{'type': 'sensor.other.gnss', 'x': 0.0, 'y': 0.0, 'z': 0.0, 'id': 'GNSS'}]
@@ -144,13 +146,46 @@ class PlannerAgent(AutonomousAgent):
         rx, ry = cx + self.geo["rear_offset"] * cyaw, cy + self.geo["rear_offset"] * syaw
         a_long = acc.x * cyaw + acc.y * syaw
         obstacles = self.obs.update(t, cx, cy)
-        preds = predict_all(obstacles, self.pp) if obstacles else []
+        if obstacles:                       # SR parks scenario actors far below ground until they trigger:
+            ez = tf.location.z              # our tracker is 2-D, so drop anything not on our level
+            actors = {a.id: a for a in self.world.get_actors([o.id for o in obstacles])}
+            keep, gone = [], []
+            for o in obstacles:
+                a = actors.get(o.id)
+                if a is not None and abs(a.get_location().z - ez) > 4.0:
+                    gone.append(f"{a.type_id} id={a.id} z={a.get_location().z:.1f}")
+                else:
+                    keep.append(o)
+            if gone and not getattr(self, "_told_hidden", False):
+                print(f"[PlannerAgent] ignoring actors off our level (ego z={ez:.1f}): {gone}")
+                self._told_hidden = True
+            obstacles = keep
+        clear = min_clearance(self.tracker.collision, rx, ry, yaw, obstacles) if obstacles else float("nan")
+        if obstacles:
+            self.min_clear = min(self.min_clear, clear)
+        preds = predict_all(inflate_vrus(obstacles), self.pp) if obstacles else []
         steer, throttle, brake, info = self.tracker.step(t, rx, ry, yaw, v, a_long, self.dt, preds)
         if info.get("done"):
             throttle, brake = 0.0, 1.0
         self._w.writerow([round(t, 3), v, info.get("v_ref", float("nan")), info.get("s_route", float("nan")),
-                          info.get("d_route", float("nan")), steer, throttle, brake])
+                          info.get("d_route", float("nan")), steer, throttle, brake, clear, len(obstacles),
+                          *self._vru_debug(obstacles, preds, info)])
         return carla.VehicleControl(throttle=float(throttle), brake=float(brake), steer=float(steer))
+
+    def _vru_debug(self, obstacles, preds, info):
+        """Nearest small obstacle (pedestrian): ds ahead of us and d on our route, its tracked and predicted
+        lengths, and the speed cap the tracker last used."""
+        nan = float("nan")
+        s_now = info.get("s_route", nan)
+        best = None
+        for k, o in enumerate(obstacles):
+            if o.length < 3.0:
+                f = self.path.to_frenet(o.x, o.y, max(0.0, s_now - 20.0), min(self.path.length, s_now + 60.0))
+                if best is None or abs(f.s - s_now) < abs(best[0]):
+                    pl = getattr(preds[k], "length", nan) if k < len(preds) else nan
+                    best = (f.s - s_now, f.d, o.length, pl)
+        v_lead = getattr(self.tracker, "last_v_lead", nan)
+        return [*(best if best else (nan, nan, nan, nan)), v_lead]
 
     def destroy(self):
         try:
@@ -159,6 +194,7 @@ class PlannerAgent(AutonomousAgent):
                 st = self.tracker.stats
                 fsm = getattr(self.tracker, "fsm", None)
                 summary = dict(sim_time_s=round(self.tick * self.dt, 2), replans=st.get("replans"),
+                               min_clearance_m=(round(self.min_clear, 2) if self.min_clear < 1e9 else None),
                                replans_failed=st.get("failed"), emergency_ticks=st.get("emergency_ticks"),
                                behavior_replans=st.get("behavior_replans", {}),
                                behavior_log=[f"{t:.1f}s {a}->{b}: {r}" for t, a, b, r in fsm.log] if fsm else [])
