@@ -47,5 +47,5 @@ class TrafficControl:
         return out
 
     def summary(self):
-        return f"{len(self.lights)} light stop lines at s={[round(s) for s, _ in self.lights]}, " \
+        return f"{len(self.lights)} light stop lines at s={[f'{s:.0f}(tl {tl.id})' for s, tl in self.lights]}, " \
                f"{len(self.signs)} stop signs at s={[round(s) for s in self.signs]}"

@@ -119,6 +119,7 @@ def run_once(scn, spec, agent, rep):
     t0 = time.time()
     base, params, delay = spec
     env = dict(os.environ, SR_NO_BACKGROUND="1", START_DELAY=str(delay))
+    env.setdefault("SR_SECONDS_PER_METER", "1.0")   # SR's 0.4 s/m budget can't absorb red-light waits
     # SIGINT first (SR's handler destroys its actors and sensors), SIGKILL only if still alive 30 s later
     cmd = ["timeout", "-k", "30", "-s", "INT", "480", sys.executable, "scenario_runner.py",
            "--route", str(variant_xml(scn, base, params)), "--route-id", "0",

@@ -44,15 +44,27 @@ class PlannerAgent(AutonomousAgent):
     def sensors(self):
         return [{'type': 'sensor.other.gnss', 'x': 0.0, 'y': 0.0, 'z': 0.0, 'id': 'GNSS'}]
 
+    def set_global_plan(self, global_plan_gps, global_plan_world_coord):
+        """Keep SR's full dense route (its own 1 m interpolation of the keypoints) before the base class
+        downsamples it: re-planning between downsampled points made the route planner loop around blocks."""
+        super().set_global_plan(global_plan_gps, global_plan_world_coord)
+        self._dense_route = [(tf.location.x, tf.location.y) for tf, _ in global_plan_world_coord]
+
     # ---- build the stack once the hero exists ------------------------------------------------------
     def _route_points(self):
-        pts = []
-        try:
-            for item in CarlaDataProvider.get_ego_vehicle_route() or []:
-                loc = item[0].location if hasattr(item[0], "location") else item[0]
-                pts.append((loc.x, loc.y))
-        except Exception:
-            pts = []
+        pts = list(getattr(self, "_dense_route", None) or [])
+        if len(pts) >= 2:
+            # segment joins can step back a little: drop short steps that point backwards (turns are kept)
+            kept = [pts[0]]
+            for p in pts[1:]:
+                dx, dy = p[0] - kept[-1][0], p[1] - kept[-1][1]
+                if len(kept) >= 2:
+                    hx, hy = kept[-1][0] - kept[-2][0], kept[-1][1] - kept[-2][1]
+                    dn, hn = math.hypot(dx, dy), math.hypot(hx, hy)
+                    if dn < 3.0 and dx * hx + dy * hy < -0.2 * dn * hn:
+                        continue
+                kept.append(p)
+            pts = kept
         if len(pts) < 2:                     # fallback: trace SR's sparse plan with CARLA's route planner
             from agents.navigation.global_route_planner import GlobalRoutePlanner
             grp = GlobalRoutePlanner(CarlaDataProvider.get_map(), 2.0)

@@ -1,7 +1,16 @@
 diff --git a/srunner/scenarios/route_scenario.py b/srunner/scenarios/route_scenario.py
-index 97ec565..dd80ad4 100644
+index 97ec565..f21a207 100644
 --- a/srunner/scenarios/route_scenario.py
 +++ b/srunner/scenarios/route_scenario.py
+@@ -48,7 +48,7 @@ from srunner.tools.route_parser import RouteParser, DIST_THRESHOLD
+ from srunner.tools.route_manipulation import interpolate_trajectory
+ 
+ 
+-SECONDS_GIVEN_PER_METERS = 0.4
++SECONDS_GIVEN_PER_METERS = float(os.environ.get("SR_SECONDS_PER_METER", "0.4"))  # carla_plan patch
+ 
+ 
+ class RouteScenario(BasicScenario):
 @@ -300,7 +300,13 @@ class RouteScenario(BasicScenario):
          behavior.add_child(scenario_triggerer)  # Tick the ScenarioTriggerer before the scenarios
  

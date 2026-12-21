@@ -38,7 +38,7 @@ class TickLogger:
         self.dir.mkdir(parents=True, exist_ok=True)
         self._f = open(self.dir / "ticks.csv", "w", newline="")
         self._w = csv.writer(self._f)
-        self._w.writerow(["t", "speed", "clearance", "n_obs", "nearest", "ttc", "ttc_actor"])
+        self._w.writerow(["t", "speed", "clearance", "n_obs", "nearest", "ttc", "ttc_actor", "tl", "tl_state"])
         self.tick, self.ready = 0, False
         self.min_clear, self.nearest = math.inf, None
         self.min_ttc, self.ttc_actor = math.inf, None
@@ -101,8 +101,10 @@ class TickLogger:
                 ttc, tact = self._ttc(actors, cx, cy, yaw, v)
                 if ttc < self.min_ttc:
                     self.min_ttc, self.ttc_actor = ttc, f"{tact}@{t:.1f}s"
+        tl = hero.get_traffic_light()
+        tl_id, tl_state = (tl.id, str(hero.get_traffic_light_state()).split(".")[-1]) if tl is not None else ("", "")
         self._w.writerow([round(t, 3), round(v, 4), clear, len(obstacles), near,
-                          (round(ttc, 3) if ttc < 1e9 else float("nan")), tact])
+                          (round(ttc, 3) if ttc < 1e9 else float("nan")), tact, tl_id, tl_state])
 
     def close(self):
         try:
