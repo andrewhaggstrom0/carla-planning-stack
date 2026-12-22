@@ -104,7 +104,7 @@ def spawn_lead_car(sim, path, s, speed_kmh):
     car = sim.world.try_spawn_actor(sim.world.get_blueprint_library().find("vehicle.tesla.model3"), tf)
     if car is None:
         raise SystemExit(f"could not spawn the lead car at s={s} (spot occupied?)")
-    tm = sim.client.get_trafficmanager()
+    tm = sim.tm                      # the session's own Traffic Manager (fresh port per process)
     tm.set_synchronous_mode(True)
     car.set_autopilot(True, tm.get_port())
     tm.set_desired_speed(car, float(speed_kmh))
@@ -183,7 +183,7 @@ def spawn_crossing_car(sim, path, s_j, approach, speed_kmh):
 
 
 def release_crossing_car(sim, cr):
-    tm = sim.client.get_trafficmanager()
+    tm = sim.tm                      # the session's own Traffic Manager (fresh port per process)
     tm.set_synchronous_mode(True)
     car = cr["car"]
     car.apply_control(carla.VehicleControl(hand_brake=False))
@@ -198,6 +198,8 @@ def release_crossing_car(sim, cr):
 
 
 def main():
+    import os as _os0
+    _os0.environ.setdefault("CARLA_TM_PORT", str(8100 + _os0.getpid() % 800))
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/default.yaml")
     ap.add_argument("--set", nargs="*", default=[], metavar="KEY=VAL")

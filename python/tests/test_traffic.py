@@ -101,3 +101,16 @@ def test_stale_green_waits_at_the_line_then_goes_on_the_next_green():
     assert f.step(o(5.0, 114.8, v=0.0, tl_stop_s=115.0, tl_state="Red", tl_ttr=0.0)).state == State.TRAFFIC_LIGHT_STOP
     dr = f.step(o(30.0, 114.8, v=0.0, tl_stop_s=115.0, tl_state="Green", tl_ttr=13.0))
     assert dr.state == State.LANE_FOLLOW and f.log[-1][3] == "light turned green"
+
+
+def test_stale_green_decision_holds_while_we_still_accelerate():
+    f = BehaviorFSM()
+    # decided at 2 m/s, 40 m out: clearing (40 + 7) / 4 = 11.8 s > red in 8 s -> stop
+    assert f.step(o(0.0, 100.0, v=2.0, tl_stop_s=140.0, tl_state="Green", tl_ttr=8.0)).state == State.TRAFFIC_LIGHT_STOP
+    # a moment later we are faster: alone this would say (35 + 7) / 8 = 5.3 s < 7 s, i.e. "go" -- but we hold
+    dr = f.step(o(1.0, 105.0, v=8.0, tl_stop_s=140.0, tl_state="Green", tl_ttr=7.0))
+    assert dr.state == State.TRAFFIC_LIGHT_STOP and dr.s_stop == 140.0
+    assert f.step(o(5.0, 125.0, v=3.0, tl_stop_s=140.0, tl_state="Yellow", tl_ttr=2.0)).state == State.TRAFFIC_LIGHT_STOP
+    assert f.step(o(9.0, 139.8, v=0.0, tl_stop_s=140.0, tl_state="Red", tl_ttr=0.0)).state == State.TRAFFIC_LIGHT_STOP
+    dr = f.step(o(40.0, 139.8, v=0.0, tl_stop_s=140.0, tl_state="Green", tl_ttr=13.0))   # fresh green: go
+    assert dr.state == State.LANE_FOLLOW and f.log[-1][3] == "light turned green"

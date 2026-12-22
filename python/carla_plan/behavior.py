@@ -143,6 +143,7 @@ class BehaviorFSM:
         self._sign_done: Optional[float] = None   # stop line of the last stop sign we fully stopped at
         self._sign_since: Optional[float] = None
         self._tl_go: Optional[float] = None       # light line we committed to on yellow
+        self._tl_stale: Optional[float] = None    # light line we decided to stop at on a stale green
 
     # -- helpers --------------------------------------------------------------------------------
     def _go(self, t: float, new: State, reason: str) -> None:
@@ -263,12 +264,20 @@ class BehaviorFSM:
             committed = self._tl_go is not None and abs(self._tl_go - o.tl_stop_s) < 1.0
             t_clear = (max(dist, 0.0) + o.tl_clear) / max(o.v, p.tl_v_clear)
             comfortable = dist > o.v ** 2 / (2.0 * p.b_comfort) - 0.5
-            if -0.5 < dist < p.tl_range and not committed and comfortable and o.tl_ttr < t_clear + p.tl_ttr_margin:
-                self._go(o.t, State.TRAFFIC_LIGHT_STOP, f"green ends in {o.tl_ttr:.1f} s, before we clear")
+            # once decided, keep stopping for this line (hysteresis): t_clear uses our current speed, so
+            # re-deciding while we still accelerate would release the stop and meet the yellow too close
+            latched = self._tl_stale is not None and abs(self._tl_stale - o.tl_stop_s) < 1.0
+            if -0.5 < dist < p.tl_range and not committed and (
+                    latched or (comfortable and o.tl_ttr < t_clear + p.tl_ttr_margin)):
+                if not latched:
+                    self._tl_stale = o.tl_stop_s
+                    self._go(o.t, State.TRAFFIC_LIGHT_STOP, f"green ends in {o.tl_ttr:.1f} s, before we clear")
                 return Directive(self.state, own, [own], min(o.tl_stop_s, b_stop), "traffic light")
         # traffic light: red -> stop; yellow -> stop only if a comfortable stop is still possible,
         # otherwise commit to this line (a yellow->red flip a moment later must not cause a panic stop)
         if math.isfinite(o.tl_stop_s) and o.tl_state in ("Red", "Yellow"):
+            if o.tl_state == "Red":
+                self._tl_stale = None                # the stale green ended: normal red/green from here
             dist = o.tl_stop_s - o.s
             committed = self._tl_go is not None and abs(self._tl_go - o.tl_stop_s) < 1.0
             comfortable = dist > o.v ** 2 / (2.0 * p.b_comfort) - 0.5

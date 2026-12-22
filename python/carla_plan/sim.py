@@ -1,6 +1,7 @@
 """CarlaSession: connect, put the world in deterministic sync mode, and always clean up."""
 from __future__ import annotations
 
+import os
 import random
 
 import carla
@@ -35,7 +36,11 @@ class CarlaSession:
         settings.no_rendering_mode = w.no_rendering
         world.apply_settings(settings)
 
-        self.tm = self.client.get_trafficmanager(s.tm_port)
+        # CARLA hosts a Traffic Manager inside the first client process that asks for a port; a host that
+        # exited (e.g. a ScenarioRunner run) can leave the port stale, and autopilot cars then never move.
+        # CARLA_TM_PORT lets every process host a fresh one (run_route sets it per process).
+        self.tm_port = int(os.environ.get("CARLA_TM_PORT", s.tm_port))
+        self.tm = self.client.get_trafficmanager(self.tm_port)
         self.tm.set_synchronous_mode(True)
         self.tm.set_random_device_seed(w.seed)
         random.seed(w.seed)
@@ -48,7 +53,7 @@ class CarlaSession:
         for a in self._actors:
             if isinstance(a, carla.Vehicle):
                 try:
-                    a.set_autopilot(False, self.cfg.server.tm_port)
+                    a.set_autopilot(False, self.tm_port)
                 except RuntimeError:
                     pass
         try:
