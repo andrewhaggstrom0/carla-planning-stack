@@ -429,7 +429,9 @@ class PlannerTracker:
                         blocker_stop_s=blocker_stop, own_lane_end=own_lane_end,
                         junction_stop_s=j_stop, in_junction=in_jct, conflict_time=t_conf,
                         tl_stop_s=tc.get('tl_line_s', INF) - (cp.rear_to_center + half_len) - c.tl_stop_gap,
-                        tl_state=tc.get('tl_state', ''), sign_stop_s=tc.get('sign_s', INF) - cp.rear_to_center,
+                        tl_state=tc.get('tl_state', ''), tl_ttr=tc.get('tl_ttr', INF),
+                        tl_clear=c.tl_stop_gap + cp.ego_length + 1.0,
+                        sign_stop_s=tc.get('sign_s', INF) - cp.rear_to_center,
                         planner_emergency=bool(getattr(self, "emergency", False)))
         n_log = len(self.fsm.log)
         d = self.fsm.step(o)

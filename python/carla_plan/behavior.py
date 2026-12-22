@@ -66,6 +66,8 @@ class Observation:
     conflict_time: float = INF            # s until crossing traffic reaches our path through it
     tl_stop_s: float = INF                # route s (rear axle) to stop at for the next traffic light
     tl_state: str = ""                    # its state: Red / Yellow / Green / ...
+    tl_ttr: float = INF                   # s until it shows red (CARLA phase timing; inf = unknown)
+    tl_clear: float = 7.0                 # m past tl_stop_s our rear must travel to clear its line
     sign_stop_s: float = INF              # route s (rear axle) to stop at for the next stop sign
     planner_emergency: bool = False
 
@@ -101,6 +103,8 @@ class BehaviorParams:
     tl_range: float = 45.0           # m   traffic lights / stop signs closer than this are acted on
     sign_wait: float = 1.0           # s   standing still at a stop sign before moving on
     sign_tol: float = 1.5            # m   "at the line" tolerance for a stop sign
+    tl_v_clear: float = 4.0          # m/s speed assumed to clear a light's line (we are slower when starting)
+    tl_ttr_margin: float = 0.5       # s   stop on green if red comes before we clear + this (stale green)
 
 
 @dataclass
@@ -252,6 +256,16 @@ class BehaviorFSM:
                     self._sign_since = None
                 self._go(o.t, State.STOP_SIGN, f"stop sign in {max(dist, 0.0):.0f} m")
                 return Directive(self.state, own, [own], min(o.sign_stop_s, b_stop), "stop sign", p.v_junction)
+        # stale green: the light turns red before our tail can clear its line (CARLA's short yellows make
+        # a late-yellow commit a red-light violation) -> stop now while that is still comfortable
+        if math.isfinite(o.tl_stop_s) and o.tl_state == "Green" and math.isfinite(o.tl_ttr):
+            dist = o.tl_stop_s - o.s
+            committed = self._tl_go is not None and abs(self._tl_go - o.tl_stop_s) < 1.0
+            t_clear = (max(dist, 0.0) + o.tl_clear) / max(o.v, p.tl_v_clear)
+            comfortable = dist > o.v ** 2 / (2.0 * p.b_comfort) - 0.5
+            if -0.5 < dist < p.tl_range and not committed and comfortable and o.tl_ttr < t_clear + p.tl_ttr_margin:
+                self._go(o.t, State.TRAFFIC_LIGHT_STOP, f"green ends in {o.tl_ttr:.1f} s, before we clear")
+                return Directive(self.state, own, [own], min(o.tl_stop_s, b_stop), "traffic light")
         # traffic light: red -> stop; yellow -> stop only if a comfortable stop is still possible,
         # otherwise commit to this line (a yellow->red flip a moment later must not cause a panic stop)
         if math.isfinite(o.tl_stop_s) and o.tl_state in ("Red", "Yellow"):

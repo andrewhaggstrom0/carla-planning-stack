@@ -73,3 +73,31 @@ if __name__ == "__main__":
         fn()
         print(f"ok  {n}")
     print(f"{len(tests)} traffic tests passed")
+
+
+def test_stale_green_stops_when_red_comes_before_we_clear():
+    f = BehaviorFSM()
+    # 15 m out at 6 m/s: clearing takes (15 + 7) / 6 = 3.7 s; red in 2 s -> stop now (15 m > 9 m comfortable)
+    dr = f.step(o(0.0, 100.0, v=6.0, tl_stop_s=115.0, tl_state="Green", tl_ttr=2.0))
+    assert dr.state == State.TRAFFIC_LIGHT_STOP and dr.s_stop == 115.0 and "green ends" in f.log[-1][3]
+
+
+def test_fresh_green_goes_and_unknown_timing_goes():
+    f = BehaviorFSM()
+    assert f.step(o(0.0, 100.0, v=6.0, tl_stop_s=115.0, tl_state="Green", tl_ttr=12.0)).state != State.TRAFFIC_LIGHT_STOP
+    g = BehaviorFSM()
+    assert g.step(o(0.0, 100.0, v=6.0, tl_stop_s=115.0, tl_state="Green")).state != State.TRAFFIC_LIGHT_STOP
+
+
+def test_stale_green_too_close_to_stop_comfortably_goes():
+    f = BehaviorFSM()
+    # 3 m out at 8 m/s: a comfortable stop needs 16 m -> keep going even though red comes soon
+    assert f.step(o(0.0, 100.0, tl_stop_s=103.0, tl_state="Green", tl_ttr=1.0)).state != State.TRAFFIC_LIGHT_STOP
+
+
+def test_stale_green_waits_at_the_line_then_goes_on_the_next_green():
+    f = BehaviorFSM()
+    f.step(o(0.0, 100.0, v=6.0, tl_stop_s=115.0, tl_state="Green", tl_ttr=2.0))
+    assert f.step(o(5.0, 114.8, v=0.0, tl_stop_s=115.0, tl_state="Red", tl_ttr=0.0)).state == State.TRAFFIC_LIGHT_STOP
+    dr = f.step(o(30.0, 114.8, v=0.0, tl_stop_s=115.0, tl_state="Green", tl_ttr=13.0))
+    assert dr.state == State.LANE_FOLLOW and f.log[-1][3] == "light turned green"

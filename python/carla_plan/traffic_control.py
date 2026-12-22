@@ -78,16 +78,32 @@ class TrafficControl:
 
     def query(self, s_now, horizon=60.0):
         """Next light line ahead (route s, state 'Red'/'Yellow'/'Green'/...) and next stop sign (route s)."""
-        out = dict(tl_line_s=math.inf, tl_state="", sign_s=math.inf)
+        out = dict(tl_line_s=math.inf, tl_state="", tl_ttr=math.inf, sign_s=math.inf)
         for s, tl in self.lights:
             if s > s_now - 1.0 and s - s_now < horizon:
                 out["tl_line_s"], out["tl_state"] = s, str(tl.get_state()).split(".")[-1]
+                out["tl_ttr"] = self.time_to_red(tl, out["tl_state"])
                 break
         for s in self.signs:
             if s > s_now - 3.0 and s - s_now < horizon:
                 out["sign_s"] = s
                 break
         return out
+
+    @staticmethod
+    def time_to_red(tl, state):
+        """Seconds until this light shows red, from CARLA's phase timing (inf if unknown)."""
+        try:
+            el = tl.get_elapsed_time()
+            if state == "Green":
+                return max(0.0, tl.get_green_time() - el) + tl.get_yellow_time()
+            if state == "Yellow":
+                return max(0.0, tl.get_yellow_time() - el)
+            if state == "Red":
+                return 0.0
+        except Exception:
+            pass
+        return math.inf
 
     def summary(self):
         return f"{len(self.lights)} light stop lines at s={[f'{s:.0f}(tl {tl.id})' for s, tl in self.lights]}, " \
