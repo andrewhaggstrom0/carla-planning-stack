@@ -1,6 +1,6 @@
 # Demo clips
 
-ScenarioRunner runs with the CARLA window's view chasing our car (`RECORD_VIEW=1`, captured with the Windows Game Bar); the text above the car shows the agent, scenario, speed, our behavior state and time-to-collision (red below 3 s).
+ScenarioRunner runs with the CARLA window's view chasing our car (`RECORD_VIEW=1`, captured with the Windows Game Bar). Subtitles come from the run's own logs: speed, our behavior state, and time-to-collision to whatever is in our path.
 
 **cutin_follow.mp4** (cutin_60, t = 73-89 s): Cut-in: the merging car is followed from its predicted lane entry, so we ease off instead of braking hard (no emergency, peak decel 3.8 m/s^2; both CARLA agents let it get within 1.3-1.4 s TTC).
 
