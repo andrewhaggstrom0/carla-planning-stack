@@ -43,6 +43,8 @@ class TickLogger:
         self.tick, self.ready = 0, False
         self.tag, self.scenario = tag, os.environ.get("SR_VARIANT", "")
         self.cam, self.vw, self.cam_img = None, None, None   # optional chase camera (RECORD_CAM=1)
+        self.view = bool(os.environ.get("RECORD_VIEW"))      # chase the CARLA window's view instead (no camera)
+        self.wall_t0 = None                                  # wall clock at logger t = 0 (RECORD_VIEW pacing)
         self.min_clear, self.nearest = math.inf, None
         self.min_ttc, self.ttc_actor = math.inf, None
 
@@ -141,6 +143,33 @@ class TickLogger:
                           (round(ttc, 3) if ttc < 1e9 else float("nan")), tact, tl_id, tl_state])
         if self.vw is not None:
             self._frame(t, v, ttc, extra)
+        if self.view:
+            self._view(hero, tf, t, v, ttc, extra)
+
+    def _view(self, hero, tf, t, v, ttc, extra):
+        """RECORD_VIEW: put the CARLA window's own view (the spectator) behind our car, write the HUD into the
+        world with debug text, and pace the run at real time. No extra render pass (cameras froze this GPU);
+        capture the window with the Windows Game Bar and make_clips.py aligns it from wall_t0."""
+        import carla
+        fwd = tf.get_forward_vector()
+        loc = tf.location
+        self.world.get_spectator().set_transform(carla.Transform(
+            carla.Location(x=loc.x - 8.0 * fwd.x, y=loc.y - 8.0 * fwd.y, z=loc.z + 3.6),
+            carla.Rotation(pitch=-15.0, yaw=tf.rotation.yaw)))
+        dbg, life = self.world.debug, 2.5 * self.dt
+        lines = [(f"{NAMES.get(self.tag, self.tag)}  {self.scenario}", carla.Color(255, 255, 255)),
+                 (f"{v * 3.6:4.0f} km/h   {extra}", carla.Color(255, 255, 255))]
+        if ttc == ttc and ttc < 1e9:
+            lines.append((f"TTC {ttc:.1f} s", carla.Color(255, 60, 60) if ttc < 3.0 else carla.Color(120, 230, 120)))
+        for k, (txt, col) in enumerate(lines):
+            dbg.draw_string(carla.Location(x=loc.x, y=loc.y, z=loc.z + 3.2 - 0.45 * k), txt, draw_shadow=True,
+                            color=col, life_time=life)
+        now = time.time()
+        if self.wall_t0 is None:
+            self.wall_t0 = now - t
+        lag = self.wall_t0 + t - now
+        if lag > 0:
+            time.sleep(lag)
 
     def close(self):
         try:
@@ -158,6 +187,6 @@ class TickLogger:
                 min_clearance_m=(round(self.min_clear, 2) if self.min_clear < 1e9 else None),
                 nearest=self.nearest,
                 min_ttc_s=(round(self.min_ttc, 2) if self.min_ttc < 1e9 else None),
-                ttc_actor=self.ttc_actor, scenario=self.scenario, agent=self.tag), indent=1))
+                ttc_actor=self.ttc_actor, scenario=self.scenario, agent=self.tag, wall_t0=self.wall_t0), indent=1))
         except Exception as e:
             print("[TickLogger] close error:", e)

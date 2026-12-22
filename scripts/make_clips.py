@@ -1,8 +1,14 @@
-"""Step 10: cut demo clips from runs recorded with RECORD_CAM=1 (chase camera, overlay burned in by
-sr_logger.TickLogger). Each clip is centred on the moment that matters, found from the run's own logs:
-min TTC, closest approach, or a behavior-log event. Writes demo/*.mp4 (H.264) and demo/README.md.
-Usage: python scripts/make_clips.py"""
+"""Step 10: cut demo clips. Two sources:
+  RECORD_VIEW=1 runs + a Windows Game Bar capture of the CARLA window (default): the run logs the wall clock at
+    its t = 0 (wall_t0), the capture's start is its file time minus its duration, so each event is found in it;
+  RECORD_CAM=1 runs (cam.mp4 per run; needs a GPU that copes with an extra camera).
+Each clip is centred on the moment that matters, from the run's own logs: min TTC, closest approach, or a
+behavior-log event. Writes demo/*.mp4 (H.264) and demo/README.md.
+Usage: python scripts/make_clips.py [--captures DIR]   (default: your Windows Videos/Captures folder)"""
+import argparse
+import glob
 import json
+import os
 import re
 import subprocess
 from pathlib import Path
@@ -36,7 +42,10 @@ def newest(scn, agent):
     best = None
     for d in (ROOT / "runs").glob(f"sr_2*_{agent}"):
         sm = d / "summary.json"
-        if (d / "cam.mp4").exists() and sm.exists() and json.loads(sm.read_text()).get("scenario") == scn:
+        if not sm.exists():
+            continue
+        js = json.loads(sm.read_text())
+        if js.get("scenario") == scn and ((d / "cam.mp4").exists() or js.get("wall_t0")):
             if best is None or d.stat().st_mtime > best.stat().st_mtime:
                 best = d
     return best
@@ -64,20 +73,77 @@ def cut(src, t0, dur, dst):
                    check=True)
 
 
+def duration(f):
+    r = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(f)],
+                       capture_output=True, text=True)
+    try:
+        return float(r.stdout.strip())
+    except ValueError:
+        return None
+
+
+def windows_skew():
+    """Windows clock minus WSL clock in s (WSL2 can drift, e.g. after sleep); 0 if Windows is not reachable."""
+    import time
+    try:
+        t0 = time.time()
+        r = subprocess.run(["powershell.exe", "-NoProfile", "-Command",
+                            "[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()"], capture_output=True, text=True, timeout=20)
+        t1 = time.time()
+        return float(r.stdout.strip()) / 1000.0 - (t0 + t1) / 2.0
+    except Exception:
+        return 0.0
+
+
+def captures(folder, skew=0.0):
+    """Game Bar captures as (file, start, end) on the WSL clock: end = file time - skew, start = end - duration."""
+    out = []
+    for f in glob.glob(os.path.join(folder, "*.mp4")):
+        dur = duration(f)
+        if dur:
+            end = os.path.getmtime(f) - skew
+            out.append((f, end - dur, end))
+    return out
+
+
+def source(d, t_ev, before, after, caps):
+    """(video file, offset in it of t_ev - before) for this run's event."""
+    if (d / "cam.mp4").exists() and (d / "cam.mp4").stat().st_size > 1000:
+        return d / "cam.mp4", t_ev - before
+    w0 = json.loads((d / "summary.json").read_text()).get("wall_t0")
+    if w0 is None:
+        return None, None
+    a = w0 + t_ev - before
+    for f, start, end in caps:
+        if start - 1.0 <= a and a + before + after <= end + 1.0:
+            return f, a - start
+    return None, None
+
+
 def main():
+    ap = argparse.ArgumentParser()
+    users = glob.glob("/mnt/c/Users/*/Videos/Captures")
+    ap.add_argument("--captures", default=users[0] if users else "")
+    args = ap.parse_args()
+    skew = windows_skew() if args.captures.startswith("/mnt/") else 0.0
+    caps = captures(args.captures, skew) if args.captures else []
+    print(f"Game Bar captures: {len(caps)} in {args.captures or '(none)'}  (Windows - WSL clock: {skew:+.2f} s)")
     OUT.mkdir(exist_ok=True)
-    made, lines = {}, ["# Demo clips", "", "Chase camera recorded during the ScenarioRunner evaluation runs "
-                       "(`RECORD_CAM=1`); overlay: agent, scenario, sim time, speed, our behavior state, "
-                       "time-to-collision (red below 3 s).", ""]
+    made, lines = {}, ["# Demo clips", "", "ScenarioRunner runs with the CARLA window's view chasing our car "
+                       "(`RECORD_VIEW=1`, captured with the Windows Game Bar); the text above the car shows the agent, "
+                       "scenario, speed, our behavior state and time-to-collision (red below 3 s).", ""]
     for name, scn, agent, event, before, after, caption in CLIPS:
         d = newest(scn, agent)
         if d is None:
-            print(f"  {name}: no recorded run for {scn}/{agent} (run sr_eval with RECORD_CAM=1)"); continue
+            print(f"  {name}: no recorded run for {scn}/{agent} (record it with RECORD_VIEW=1)"); continue
         t = event_time(d, event)
         if t is None:
             print(f"  {name}: event '{event}' not found in {d.name}"); continue
+        src, off = source(d, t, before, after, caps)
+        if src is None:
+            print(f"  {name}: no capture covers {scn}/{agent} at t={t:.1f} s (was the Game Bar recording?)"); continue
         dst = OUT / f"{name}.mp4"
-        cut(d / "cam.mp4", t - before, before + after, dst)
+        cut(src, off, before + after, dst)
         made[name] = dst
         lines += [f"**{name}.mp4** ({scn}, t = {t - before:.0f}-{t + after:.0f} s): {caption}", ""]
         print(f"  {name}: {dst.relative_to(ROOT)}  ({scn}/{agent}, event {event} at {t:.1f} s)")
