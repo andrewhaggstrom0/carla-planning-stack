@@ -18,7 +18,8 @@ class PlannerLoggedAgent(PlannerAgent):
         if self._mhero is None:
             self._mhero = next((a for a in CarlaDataProvider.get_world().get_actors().filter("vehicle.*")
                                 if a.attributes.get("role_name") == "hero"), None)
-        self._mlog.step(self._mhero)
+        fsm = getattr(getattr(self, "tracker", None), "fsm", None)
+        self._mlog.step(self._mhero, f"behavior: {fsm.state.value}" if fsm is not None else "")
         return control
 
     def destroy(self):
