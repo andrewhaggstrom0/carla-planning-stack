@@ -25,8 +25,14 @@ def num(x):
 def fmt(v, nd=2):
     if v is None:
         return "-"
-    if isinstance(v, str):
-        return v
+    if isinstance(v, str):                   # values read back from CSV are text: format numbers, keep words
+        t = v.strip()
+        if t == "":
+            return "-"
+        n = num(t)
+        if n is None or t.lower() in ("true", "false", "nan", "inf"):
+            return t
+        return str(int(n)) if n.is_integer() and "." not in t and "e" not in t.lower() else f"{n:.{nd}f}"
     return f"{v:.{nd}f}" if isinstance(v, float) else str(v)
 
 
@@ -88,14 +94,22 @@ def main():
     s7 = []
     for ag, f in (("planner", "step7_planner.csv"), ("basic_agent", "step7_basic_agent.csv")):
         for r in read(RES / f):
-            r = dict(r); r["agent"] = AGENT_NAME[ag]; s7.append(r)
+            r = dict(r); r["agent"] = AGENT_NAME[ag]
+            if ag != "planner":                  # commanded-reference and replan columns exist for our planner only
+                for k in ("a_ref_max", "jerk_ref_p95", "failed", "emerg"):
+                    r[k] = None
+            s7.append(r)
     if s7:
         cols = ["scenario", "agent", "goal", "time_s", "collisions", "min_clear_m", "a_lon_rms", "a_ref_max",
                 "jerk_ref_p95", "a_lat_p95", "failed", "emerg", "lane_changes", "yields", "yield_s"]
         s7.sort(key=lambda r: (r["scenario"], r["agent"] != "ours"))
         parts.append(write("table2_step7", cols, s7, "Table 2. Closed-loop scenarios (run_route, Town03 route, 354 m)",
                            "empty road; blocking = parked car to pass; lead = slower car ahead; crossing = car with "
-                           "priority at a two-way stop. a_ref / jerk_ref are the commanded reference (planner only)."))
+                           "priority at a two-way stop. a_ref / jerk_ref are the commanded reference (planner only). "
+                           "BasicAgent (CARLA defaults) does not overtake: in blocking it waits behind the parked car "
+                           "until the 150 s limit. The crossing car is released when the ego slows for the stop sign "
+                           "before that junction, so for an agent that does not stop there the conflict never happens "
+                           "(BasicAgent: no yield, 31 m clearance). Lights and stop signs are scored in Table 1."))
 
     old = {r["scenario"]: r for r in read(ROOT / "runs" / "sr_runs_9_1.csv") if r["agent"] == "planner" and r.get("rep", "0") == "0"}
     new = {r["scenario"].split("_")[0]: r for r in read(RES / "sr_runs_town03.csv") if r["agent"] == "planner"
@@ -112,7 +126,8 @@ def main():
                            "Table 3. Our stack, Step 9.1 vs final (same four base scenarios)",
                            "9.2: jerk-limited reference + tapered stop profile, cut-in cars followed from predicted lane "
                            "entry, CTRV turn-rate decay + lane alignment. 9.3: dense SR route, lights matched like "
-                           "ScenarioRunner judges them, stale-green rule."))
+                           "ScenarioRunner judges them, stale-green rule. Commanded accel max includes the emergency "
+                           "brake command where a genuine hazard required it (pedestrian dart-out, red-light runner)."))
     (RES / "RESULTS.md").write_text("\n\n".join(parts) + "\n")
     print("\n\n".join(parts))
     print(f"\nwritten: results/RESULTS.md and table*.csv/.md (commit {commit})")

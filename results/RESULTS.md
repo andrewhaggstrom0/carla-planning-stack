@@ -1,6 +1,6 @@
 # Results
 
-Generated 2026-12-21 20:25 from commit `38f60c9` by `scripts/run_final_eval.sh` (CARLA 0.9.16, ScenarioRunner v0.9.16, sync 20 Hz, no background traffic). ScenarioRunner is deterministic in this setup, so robustness comes from scenario variants, not repeats.
+Generated 2026-12-21 20:39 from commit `38c76e6` by `scripts/run_final_eval.sh` (CARLA 0.9.16, ScenarioRunner v0.9.16, sync 20 Hz, no background traffic). ScenarioRunner is deterministic in this setup, so robustness comes from scenario variants, not repeats.
 
 
 ### Table 1. ScenarioRunner routes: our stack vs CARLA's BehaviorAgent and BasicAgent
@@ -30,22 +30,22 @@ clean = 100% route, 0 collisions, 0 red-light and 0 stop-sign violations. Min cl
 
 ### Table 2. Closed-loop scenarios (run_route, Town03 route, 354 m)
 
-empty road; blocking = parked car to pass; lead = slower car ahead; crossing = car with priority at a two-way stop. a_ref / jerk_ref are the commanded reference (planner only).
+empty road; blocking = parked car to pass; lead = slower car ahead; crossing = car with priority at a two-way stop. a_ref / jerk_ref are the commanded reference (planner only). BasicAgent (CARLA defaults) does not overtake: in blocking it waits behind the parked car until the 150 s limit. The crossing car is released when the ego slows for the stop sign before that junction, so for an agent that does not stop there the conflict never happens (BasicAgent: no yield, 31 m clearance). Lights and stop signs are scored in Table 1.
 
 | scenario | agent | goal | time_s | collisions | min_clear_m | a_lon_rms | a_ref_max | jerk_ref_p95 | a_lat_p95 | failed | emerg | lane_changes | yields | yield_s |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| blocking | ours | True | 111.65 | 0 | 1.21 | 0.7881614523250706 | 2.503742826030805 | 2.6024604112923484 | 2.2 | 0 | 0 | 2 | 0 | 0.0 |
-| blocking | BasicAgent | False | 150.0 | 0 | 2.236 | 0.932516595215101 | 8.526512829121203e-15 | 0.0 | 1.1 |  |  | 0 | 0 | 0.0 |
-| crossing | ours | True | 113.75 | 0 | 7.594 | 0.770854140498669 | 2.173578623437871 | 2.5167312698005646 | 2.12 | 0 | 0 | 0 | 1 | 2.1 |
-| crossing | BasicAgent | True | 44.8 | 0 | 30.926 | 1.2614603186774545 | 8.526512829121203e-15 | 0.0 | 3.26 |  |  | 0 | 0 | 0.0 |
-| empty | ours | True | 114.4 | 0 |  | 0.7810453962558221 | 2.418825407737016 | 3.3105729769610592 | 2.09 | 0 | 0 | 0 | 0 | 0.0 |
-| empty | BasicAgent | True | 44.85 | 0 |  | 1.273274983459117 | 8.526512829121203e-15 | 0.0 | 3.33 |  |  | 0 | 0 | 0.0 |
-| lead | ours | True | 112.3 | 0 | 17.105 | 0.7773262954019945 | 1.8086855773868877 | 2.2343842563246303 | 2.08 | 0 | 0 | 0 | 0 | 0.0 |
-| lead | BasicAgent | True | 67.3 | 0 | 5.292 | 1.8877200291283616 | 8.526512829121203e-15 | 0.0 | 2.55 |  |  | 0 | 0 | 0.0 |
+| blocking | ours | True | 111.65 | 0 | 1.21 | 0.79 | 2.50 | 2.60 | 2.20 | 0 | 0 | 2 | 0 | 0.00 |
+| blocking | BasicAgent | False | 150.00 | 0 | 2.24 | 0.93 | - | - | 1.10 | - | - | 0 | 0 | 0.00 |
+| crossing | ours | True | 113.75 | 0 | 7.59 | 0.77 | 2.17 | 2.52 | 2.12 | 0 | 0 | 0 | 1 | 2.10 |
+| crossing | BasicAgent | True | 44.80 | 0 | 30.93 | 1.26 | - | - | 3.26 | - | - | 0 | 0 | 0.00 |
+| empty | ours | True | 114.40 | 0 | - | 0.78 | 2.42 | 3.31 | 2.09 | 0 | 0 | 0 | 0 | 0.00 |
+| empty | BasicAgent | True | 44.85 | 0 | - | 1.27 | - | - | 3.33 | - | - | 0 | 0 | 0.00 |
+| lead | ours | True | 112.30 | 0 | 17.11 | 0.78 | 1.81 | 2.23 | 2.08 | 0 | 0 | 0 | 0 | 0.00 |
+| lead | BasicAgent | True | 67.30 | 0 | 5.29 | 1.89 | - | - | 2.55 | - | - | 0 | 0 | 0.00 |
 
 ### Table 3. Our stack, Step 9.1 vs final (same four base scenarios)
 
-9.2: jerk-limited reference + tapered stop profile, cut-in cars followed from predicted lane entry, CTRV turn-rate decay + lane alignment. 9.3: dense SR route, lights matched like ScenarioRunner judges them, stale-green rule.
+9.2: jerk-limited reference + tapered stop profile, cut-in cars followed from predicted lane entry, CTRV turn-rate decay + lane alignment. 9.3: dense SR route, lights matched like ScenarioRunner judges them, stale-green rule. Commanded accel max includes the emergency brake command where a genuine hazard required it (pedestrian dart-out, red-light runner).
 
 | scenario | metric | Step 9.1 | final |
 |---|---|---|---|

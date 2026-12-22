@@ -1,6 +1,6 @@
 ### Table 3. Our stack, Step 9.1 vs final (same four base scenarios)
 
-9.2: jerk-limited reference + tapered stop profile, cut-in cars followed from predicted lane entry, CTRV turn-rate decay + lane alignment. 9.3: dense SR route, lights matched like ScenarioRunner judges them, stale-green rule.
+9.2: jerk-limited reference + tapered stop profile, cut-in cars followed from predicted lane entry, CTRV turn-rate decay + lane alignment. 9.3: dense SR route, lights matched like ScenarioRunner judges them, stale-green rule. Commanded accel max includes the emergency brake command where a genuine hazard required it (pedestrian dart-out, red-light runner).
 
 | scenario | metric | Step 9.1 | final |
 |---|---|---|---|
